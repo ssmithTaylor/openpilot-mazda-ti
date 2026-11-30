@@ -370,7 +370,7 @@ class ParkedEpsDiag:
     doc_mem[LIVE_KEY] = live
     try:
       if self._mem is not None:
-        self._mem.put_nonblocking(PROGRESS_KEY, json.dumps(doc_mem))
+        self._mem.put(PROGRESS_KEY, json.dumps(doc_mem))
       if final and self._params is not None:
         doc_flash = {k: v for k, v in doc.items() if k != LIVE_KEY}
         self._params.put_nonblocking(PROGRESS_KEY, json.dumps(doc_flash))
@@ -388,11 +388,11 @@ class ParkedEpsDiag:
     self._clear_inflight()
     try:
       if self._params is not None:
-        self._params.put_bool_nonblocking(PARAM_KEY, False)
+        self._params.put_bool(PARAM_KEY, False)
     except Exception:
       try:
         if self._params is not None:
-          self._params.put_bool(PARAM_KEY, False)
+          self._params.put_bool_nonblocking(PARAM_KEY, False)
       except Exception:
         pass
     try:

@@ -151,7 +151,8 @@ class Car:
         self.eps_diag = ParkedEpsDiag(self.params, self.params_memory)
       except Exception:
         cloudlog.exception("Failed to initialize ParkedEpsDiag; clearing TiEpsDiag")
-        self.params.put_bool_nonblocking("TiEpsDiag", False)
+        self.params.put_bool("TiEpsDiag", False)
+        update_frogpilot_toggles()
         self.eps_diag = None
 
   def state_update(self) -> car.CarState:
@@ -270,16 +271,20 @@ class Car:
         from openpilot.selfdrive.car.mazda.eps_diag import unpack_can_packets
         tx_msgs, done = self.eps_diag.step(time.monotonic(), CS, unpack_can_packets(self._last_can_strs))
         if tx_msgs:
-          self.pm.send('sendcan', can_list_to_can_capnp(tx_msgs, msgtype='sendcan', valid=CS.canValid))
+          self.pm.send('sendcan', can_list_to_can_capnp(tx_msgs, msgtype='sendcan'))
         if done:
           self.eps_diag = None
+          update_frogpilot_toggles()
+          self.frogpilot_toggles = get_frogpilot_toggles()
       except Exception:
         cloudlog.exception("ParkedEpsDiag failed; aborting and clearing TiEpsDiag")
         try:
           self.eps_diag.finish("error")
         except Exception:
-          self.params.put_bool_nonblocking("TiEpsDiag", False)
+          self.params.put_bool("TiEpsDiag", False)
         self.eps_diag = None
+        update_frogpilot_toggles()
+        self.frogpilot_toggles = get_frogpilot_toggles()
       self.CS_prev = CS.as_reader()
       return
 
