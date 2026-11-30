@@ -191,8 +191,8 @@ RAISE_SIM_DT_S = 0.1            # the planner's raise prediction steps (CM.raise
 ARRIVED_MPH = 0.5               # plan A8-R1: at the corner speed + this (was 1.5, the measured manoeuvre definition CM.ARRIVED_MPH;
                                 # 1.0 ruled; the largest value <= 1.0 passing every suite on a 0.1 grid is 0.5: the lead-held e2e cases)
 RESP_FACTOR = 1.0               # plan with the measured deceleration
-BUFFER_S = 0.3                  # extra seconds of start-early margin (was 1.0; 2026-11-24, arrive just in time)
-ENTRY_M = 0.0                   # be at the corner speed this far before the aim point (was 10 m; 2026-11-24)
+BUFFER_S = 0.8                  # extra seconds of start-early margin (was 0.3; 2026-11-30 chauffeur early-finish, cold-day gated)
+ENTRY_M = 10.0                  # be at the corner speed this far before the aim point (was 0.0; 2026-11-30 chauffeur early-finish)
 RAISE_MARGIN_MPH = 4.0          # FAULT 2: with the tightest point ahead, no raise while the car is above its speed by more than this.
                                 # Why 4: the raise itself is model-timed against the TIGHTEST point's speed (CM.raise_due: the car,
                                 # raised now, bottoms out at it), and a raise must go out before the car is down there because the
