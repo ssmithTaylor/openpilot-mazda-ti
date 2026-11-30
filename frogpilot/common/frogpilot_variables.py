@@ -112,7 +112,7 @@ EXCLUDED_KEYS = {
   "CurvatureData", "ExperimentalLongitudinalEnabled", "KonikMinutes", "MapBoxRequests", "ModelDrivesAndScores", "ModelVersions",
   "openpilotMinutes", "OverpassRequests", "SpeedLimits", "SpeedLimitsFiltered", "UpdaterAvailableBranches",
   "TiTestProgress", "TiTestQueue", "TiTestGate", "TiTestLock", "TiAbConfig", "TiAbProgress", "TiAbOn", "TiAbPin", "TiAbStatus", "TiPlanOn", "TiPlan", "TiPlanAck", "TiTestHold", "TiCruiseCheck", "TiCruiseCheckStatus", "TiButtonTest", "TiButtonTestStatus", "TiCurveOn", "TiCurvePlan", "TiCurveStatus", "TiCurveDeliver", "TiCurveView", "TiCurveDing", "TiSetSpeedLeft",
-  "MapCurvatures", "MapTargetVelocities", "CommaLogsUrl"
+  "TiEpsDiagSummary", "MapCurvatures", "MapTargetVelocities", "CommaLogsUrl"
 }
 
 TINYGRAD_FILES = [
@@ -314,6 +314,8 @@ frogpilot_default_params: list[tuple[str, str | bytes, int, str]] = [
   ("TiLadder", "0", 3, "0"),
   ("TiPulses", "0", 3, "0"),
   ("TiIdentAll", "0", 3, "0"),
+  ("TiEpsDiag", "0", 3, "0"),
+  ("TiEpsDiagSummary", "", 3, ""),
   ("SteerAuthorityAdvisory", "1", 2, "1"),
   ("NNFFGainCorrection", "0", 3, "0"),
   ("LateralTune", "0", 1, "0"),
@@ -781,6 +783,10 @@ class FrogPilotVariables:
     toggle.ti_ident_all = (params.get_bool("TiIdentAll")
                            if toggle.tuning_level >= level["TiIdentAll"]
                            else default.get_bool("TiIdentAll"))
+    # Parked-only read-only EPS UDS 0x22 diagnostic scan (selfdrive/car/mazda/eps_diag.py). One-shot, default off.
+    toggle.ti_eps_diag = (params.get_bool("TiEpsDiag")
+                          if toggle.tuning_level >= level["TiEpsDiag"]
+                          else default.get_bool("TiEpsDiag"))
     toggle.lat_friction_comp = (params.get_bool("LatFrictionComp")
                                 if toggle.tuning_level >= level["LatFrictionComp"]
                                 else default.get_bool("LatFrictionComp"))

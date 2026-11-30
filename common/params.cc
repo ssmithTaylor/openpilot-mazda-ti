@@ -392,6 +392,8 @@ std::unordered_map<std::string, uint32_t> keys = {
     {"TiLadder", PERSISTENT},
     {"TiPulses", PERSISTENT},
     {"TiIdentAll", PERSISTENT},
+    {"TiEpsDiag", PERSISTENT},
+    {"TiEpsDiagSummary", PERSISTENT},
     {"SteerAuthorityAdvisory", PERSISTENT},
     {"NNFFGainCorrection", PERSISTENT},
     {"LastMapsUpdate", PERSISTENT},

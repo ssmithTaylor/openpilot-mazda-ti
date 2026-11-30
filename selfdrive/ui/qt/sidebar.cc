@@ -22,7 +22,7 @@
 // that these limits, key sets and the allow-list agree with the Python copy.
 namespace {
 
-constexpr int TI_TEST_MAX_TESTS = 4;
+constexpr int TI_TEST_MAX_TESTS = 5;
 constexpr int TI_TEST_MAX_SETTINGS = 3;
 constexpr int TI_TEST_MAX_BINS = 5;
 constexpr int TI_TEST_MAX_STEPS = 16;
@@ -71,6 +71,7 @@ const TiTestAllowed TI_TEST_ALLOWED[] = {
   {"TiLadder", "ti_ladder", true},
   {"TiPulses", "ti_pulses", true},
   {"TiIdentAll", "ti_ident_all", true},
+  {"TiEpsDiag", "ti_eps_diag", true},
 };
 
 const QStringList TI_TEST_ACTIVE_SOURCES = {"TiDither"};

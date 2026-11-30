@@ -52,6 +52,9 @@ class Car:
     self.last_mazda_diagnostics = None
 
     self.params = Params()
+    self.params_memory = Params("/dev/shm/params")
+    self.eps_diag = None
+    self._last_can_strs: list[bytes] = []
 
     if CI is None:
       # wait for one pandaState and one CAN packet
@@ -141,11 +144,22 @@ class Car:
 
     update_frogpilot_toggles()
 
+    # Optional parked-only read-only Mazda EPS UDS 0x22 diagnostic scan (runs before ControlsReady while pandad holds ELM327)
+    if self.CP.carName == "mazda" and not self.CP.passive and self.params.get_bool("TiEpsDiag"):
+      try:
+        from openpilot.selfdrive.car.mazda.eps_diag import ParkedEpsDiag
+        self.eps_diag = ParkedEpsDiag(self.params, self.params_memory)
+      except Exception:
+        cloudlog.exception("Failed to initialize ParkedEpsDiag; clearing TiEpsDiag")
+        self.params.put_bool_nonblocking("TiEpsDiag", False)
+        self.eps_diag = None
+
   def state_update(self) -> car.CarState:
     """carState update loop, driven by can"""
 
     # Update carState from CAN
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
+    self._last_can_strs = can_strs
     CS, FPCS = self.CI.update(self.CC_prev, can_strs, self.frogpilot_toggles)
 
     self.sm.update(0)
@@ -250,6 +264,24 @@ class Car:
     self.update_events(CS)
 
     self.state_publish(CS, FPCS)
+
+    if self.eps_diag is not None:
+      try:
+        from openpilot.selfdrive.car.mazda.eps_diag import unpack_can_packets
+        tx_msgs, done = self.eps_diag.step(time.monotonic(), CS, unpack_can_packets(self._last_can_strs))
+        if tx_msgs:
+          self.pm.send('sendcan', can_list_to_can_capnp(tx_msgs, msgtype='sendcan', valid=CS.canValid))
+        if done:
+          self.eps_diag = None
+      except Exception:
+        cloudlog.exception("ParkedEpsDiag failed; aborting and clearing TiEpsDiag")
+        try:
+          self.eps_diag.finish("error")
+        except Exception:
+          self.params.put_bool_nonblocking("TiEpsDiag", False)
+        self.eps_diag = None
+      self.CS_prev = CS.as_reader()
+      return
 
     initialized = (not any(e.name == EventName.controlsInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])

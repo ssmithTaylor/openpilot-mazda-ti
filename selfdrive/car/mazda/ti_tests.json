@@ -100,6 +100,19 @@
         ]
       },
       "auto_off": {"at_ignition_off": true}
+    },
+    {
+      "id": "ti_eps_diag",
+      "title": "Parked EPS diagnostic scan",
+      "description": "Read-only parked scan of EPS UDS diagnostics (0x730). Turn ON, cycle ignition while parked, turn wheel left/right. Auto-clears when done or moving.",
+      "settings": [
+        {"key": "TiEpsDiag", "on": true}
+      ],
+      "progress": {
+        "metric": "engaged_seconds",
+        "target_seconds": 90
+      },
+      "auto_off": {"at_ignition_off": false}
     }
   ]
 }

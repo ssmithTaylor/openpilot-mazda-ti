@@ -79,14 +79,16 @@ OFF = NS(ti_dither=False)
 def test_shipped_definitions_are_valid_and_define_the_dither_bands():
   tests, errors = tt.load_definitions()
   assert errors == []
-  # The queue order on the Tests screen: the dither, then the three identification tests (ti_ident.py)
-  assert [t.id for t in tests] == ["ti_dither", "ti_sweep", "ti_ladder", "ti_pulses"]
+  # The queue order on the Tests screen: the dither, the three identification tests (ti_ident.py), then parked EPS diag
+  assert [t.id for t in tests] == ["ti_dither", "ti_sweep", "ti_ladder", "ti_pulses", "ti_eps_diag"]
   d = tests[0]
   assert d.settings == (("TiDither", True),) and d.metric == "active_seconds" and d.target_seconds == 300
   assert d.bins == ((36, 40, "36-40", False), (43, 50, "43-50", True), (56, 62, "56-62", False))
   assert d.at_ignition_off                       # never stays armed silently across drives
   # Every bin starts above the dither's minimum speed, so all of it is reachable.
   assert min(b[0] for b in d.bins) * MPH > td.MIN_SPEED_MPS
+  eps = tests[4]
+  assert eps.settings == (("TiEpsDiag", True),) and not eps.at_ignition_off and eps.target_seconds == 90
 
 
 # ---- validation ------------------------------------------------------------------------------------------------

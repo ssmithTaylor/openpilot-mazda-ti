@@ -49,7 +49,10 @@ MS_TO_MPH = 1.0 / 0.44704
 # actually applies, the value that means "on"). Each is a plain boolean, exposed in Settings and read live by the car
 # controller. Mirrored in selfdrive/ui/qt/sidebar.cc (TI_TEST_ALLOWED); test_mazda_ti_tests.py checks the two agree.
 ALLOWED_SETTINGS = {"TiDither": ("ti_dither", True), "TiSweep": ("ti_sweep", True), "TiLadder": ("ti_ladder", True),
-                    "TiPulses": ("ti_pulses", True), "TiIdentAll": ("ti_ident_all", True)}
+                    "TiPulses": ("ti_pulses", True), "TiIdentAll": ("ti_ident_all", True),
+                    "TiEpsDiag": ("ti_eps_diag", True)}
+# Parked-only UDS diagnostic scan (eps_diag.py): never counted as engaged driving; runs before ControlsReady.
+PARKED_DIAG_KEY = "TiEpsDiag"
 # The run-all switch of the identification tests (ti_ident.py): allow-listed so ALL TESTS OFF and the screen can switch
 # it, but no definition may use it; while it is on, every step_seconds test counts as switched on.
 RUN_ALL_SETTING = "TiIdentAll"
@@ -72,7 +75,7 @@ AUTO_OFF_KEYS = {"at_ignition_off"}
 ALTERNATE_KEYS = {"arms", "min_dwell_s", "switch_when"}
 ARM_KEYS = {"id", "settings"}
 
-MAX_TESTS = 4
+MAX_TESTS = 5
 MAX_SETTINGS = 3
 MAX_BINS = 5
 MAX_STEPS = 16
@@ -119,6 +122,7 @@ REASON_TEXT = {
   "extra": "Running: window complete, collecting extra",
   "lat": "Waiting: lateral demand above the limit",
   "switch": "Switching to the next test",
+  "parked_reboot": "Armed: cycle ignition while parked to run",
 }
 
 
@@ -500,6 +504,8 @@ class TestAccountant:
             counted[slot] = counted.get(slot, 0.0) + credit[3]
             self.version += 1
           continue
+        if PARKED_DIAG_KEY in t.keys:
+          continue
         counting = (not t.keys.isdisjoint(active_keys)) if t.metric == "active_seconds" else bool(engaged)
         if counting:
           arm = arms.get(t.id) if arms else None
@@ -574,7 +580,10 @@ class TestAccountant:
     for t in self.tests:
       if t.id in on:
         for key in sorted(t.keys):
-          text = REASON_TEXT.get((reasons or {}).get(key))
+          code = (reasons or {}).get(key)
+          if code is None and key == PARKED_DIAG_KEY:
+            code = "parked_reboot"
+          text = REASON_TEXT.get(code)
           if text is not None:
             status[t.id] = (text + (notes or {}).get(key, ""))[:80]
             break
