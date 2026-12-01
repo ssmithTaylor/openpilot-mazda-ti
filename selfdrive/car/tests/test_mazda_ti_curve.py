@@ -1053,3 +1053,16 @@ def test_no_start_while_coasting_far_above_set_speed_after_gas_override():
   run(c, car, 800, lambda f, car: plan(29, corner=35, dist=200.0), start=100)
   assert any(b == "SET_MINUS" for _, b in car.sent) and car.set < 40
 
+
+def test_strong_pass_count_memory_bend_not_released_by_weak_preview():
+  """Reproduces 00000363 seg 11: a 28-pass remembered bend must not be falsely released as 'absent'
+  when the 6 s vision preview at the S-bend exit still under-reads the upcoming apex."""
+  import numpy as np
+  from openpilot.selfdrive.car.mazda import ti_curve_plan as P
+  pl = P.Planner(None)
+  pl.fc = (np.array([1.0, 2.0, 4.0, 6.0]), np.array([-0.001, 0.0, 0.001, 0.0025]))
+  a = {"strong": "passes", "late": False, "start_t": 0.0, "cap": 2.5, "low_at": 135.0}
+  rel, why = pl._release_reading(22.6, 41, a, 135.0, 1.0)
+  assert rel is None and why == "memory_passes", (rel, why)
+
+

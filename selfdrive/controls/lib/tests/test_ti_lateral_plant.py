@@ -11,6 +11,7 @@ import pytest
 from openpilot.selfdrive.car.mazda.lateral_plant import (
   TiLateralPlant, EFF_MAX, K_EFF, U_KNEE, DEAD_STOCK_TIME,
   STATE_TI_STOCK, STATE_TI_ONLY, STATE_STOCK_ONLY, STATE_NONE, STATE_RAMP_FLAG,
+  ONLINE_ALPHA_MIN, ONLINE_ALPHA_MAX,
 )
 
 SPEEDS = [3.0, 7.0, 10.0, 12.5, 15.0, 17.5, 20.0, 25.0, 30.0, 40.0]
@@ -313,3 +314,54 @@ class TestNumerics:
     p = plant(ti_active=True, stock_active=False)
     assert p.forward(600.0, 2.0) == pytest.approx(p.forward(600.0, 7.0))
     assert p.forward(600.0, 60.0) == pytest.approx(p.forward(600.0, 35.0))
+
+
+class TestOnlineAlpha:
+  def test_converges_to_true_gain_both_directions(self):
+    for true_gain, u_left in ((0.90, 450.0), (1.08, -450.0)):
+      p = plant()
+      v = 20.0
+      pred_ss = p.forward_base(u_left, v)
+      meas_right = -(true_gain * pred_ss)
+      for _ in range(18000):   # 180 s of steady loaded curve
+        p.update_online_alpha(u_left, v, meas_right, 0.0, 0.0, 0.01, 0.5, False, False, active=True)
+      assert p.alpha_ti == pytest.approx(true_gain, abs=0.01)
+      assert p.alpha_stock == pytest.approx(p.alpha_ti, abs=1e-12)
+      assert p.online_alpha_qual_s > 100.0
+
+  def test_straight_road_never_drifts(self):
+    p = plant()
+    for _ in range(60000):     # 10 min of straight/gentle highway
+      p.update_online_alpha(120.0, 25.0, -0.20, 0.0, 0.0, 0.0, 0.2, False, False, active=True)
+    assert p.alpha_ti == 1.0 and p.alpha_stock == 1.0 and p.online_alpha_qual_s == 0.0
+
+  def test_gates_reject_bank_transients_saturation_and_overrides(self):
+    v = 20.0
+    for kwargs in (
+      dict(u_left=450.0, roll=0.06, rate=0.5, pressed=False, limited=False, ramp=False, v=v),     # heavy bank
+      dict(u_left=450.0, roll=0.0, rate=6.0, pressed=False, limited=False, ramp=False, v=v),      # moving wheel
+      dict(u_left=590.0, roll=0.0, rate=0.5, pressed=False, limited=False, ramp=False, v=v),      # near saturation
+      dict(u_left=450.0, roll=0.0, rate=0.5, pressed=True, limited=False, ramp=False, v=v),       # driver pressed
+      dict(u_left=450.0, roll=0.0, rate=0.5, pressed=False, limited=True, ramp=False, v=v),       # safety limited
+      dict(u_left=450.0, roll=0.0, rate=0.5, pressed=False, limited=False, ramp=True, v=v),       # EPS ramp-in
+      dict(u_left=450.0, roll=0.0, rate=0.5, pressed=False, limited=False, ramp=False, v=10.0),   # too slow
+    ):
+      p = plant(ramp_in=kwargs["ramp"])
+      pred_ss = p.forward_base(kwargs["u_left"], kwargs["v"])
+      meas_right = -(0.80 * pred_ss)
+      for _ in range(1000):
+        p.update_online_alpha(kwargs["u_left"], kwargs["v"], meas_right, 0.0, 0.0,
+                              kwargs["roll"], kwargs["rate"], kwargs["pressed"], kwargs["limited"], active=True)
+      assert p.alpha_ti == 1.0 and p.online_alpha_qual_s == 0.0, kwargs
+
+  def test_bounded_and_persists_across_reset(self):
+    for extreme, bound in ((0.40, ONLINE_ALPHA_MIN), (2.00, ONLINE_ALPHA_MAX)):
+      p = plant()
+      pred_ss = p.forward_base(450.0, 20.0)
+      for _ in range(30000):
+        p.update_online_alpha(450.0, 20.0, -(extreme * pred_ss), 0.0, 0.0, 0.0, 0.0, False, False, active=True)
+      assert p.alpha_ti == pytest.approx(bound, abs=1e-6)
+      assert ONLINE_ALPHA_MIN <= p.alpha_ti <= ONLINE_ALPHA_MAX
+    p.reset()
+    assert p._pred_lp == 0.0
+    assert p.alpha_ti == pytest.approx(ONLINE_ALPHA_MAX, abs=1e-6)

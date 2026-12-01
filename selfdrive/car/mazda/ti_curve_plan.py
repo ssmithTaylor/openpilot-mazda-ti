@@ -98,8 +98,8 @@ CONFIRM_SHARE = 0.6
 #    the next (REL_LATE_SKIP_S); after that the rules above apply (a start anywhere in the window is normal: just in time);
 #  * a bend never read validly by its entry is kept (slowed for), as one never confirmed is.
 REL_ON = True                     # False: the old single-tick release (measurement baseline only)
-REL_STRONG = "record"             # which memory is never released: "record_or_passes" (a trouble record or REL_STRONG_PASSES
-                                  # passes), "record" (a trouble record only), "none" (only the reading rules apply)
+REL_STRONG = "record_or_passes"   # which memory is never released: "record_or_passes" (a trouble record or REL_STRONG_PASSES
+                                  # passes — 2026-12-01 00000363 seg 11: a 28-pass bend was falsely released at the 6 s S-bend edge)
 REL_TICKS = 2
 REL_LATE_SKIP_S = 0.4             # a start inside the decision window: its readings count only from this long after it (2 ticks)
 REL_STRONG_PASSES = 10
@@ -1811,7 +1811,9 @@ class Planner:
         above += RESTORE_SIM_DT_S
     if u_c is None:
       return top
-    cl = min(top, int(math.ceil(u_c - 1e-6)))
+    # Floor (never below T) instead of ceil so restoring before a tight bend doesn't step 1 mph past the start threshold and
+    # immediately trigger SET- (2026-12-01 F1-3 / F1-18 chained-bend yoyo fix).
+    cl = min(top, max(T, int(math.floor(u_c + 1e-6))))
     if above < RESTORE_GAIN_S - 1e-9:
       cl = min(cl, max(s0, int(math.floor(mph + 1e-6))))     # no raise that buys nothing: the set speed (or the speed) now
     return cl

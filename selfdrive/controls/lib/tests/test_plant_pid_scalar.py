@@ -7,6 +7,7 @@ import struct
 from types import SimpleNamespace as NS
 
 import numpy as np
+import pytest
 
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque, PlantPID
@@ -85,3 +86,53 @@ def test_saturation_timer_matches_upstream_bit_for_bit():
     a, b = up._check_saturation(*args), ours._check_saturation(*args)
     assert a == b and type(a) is type(b), k
     assert key(up.sat_time) == key(ours.sat_time), k
+
+
+def test_adaptive_kp_ramps_smoothly_and_preserves_high_slider():
+  from cereal import car, log
+  from openpilot.selfdrive.car.mazda.lateral_plant import TiLateralPlant
+  from openpilot.selfdrive.controls.lib.latcontrol_torque import (
+    ADAPTIVE_KP_ERR_HI, ADAPTIVE_KP_ERR_LO, ADAPTIVE_KP_HI,
+  )
+  from openpilot.selfdrive.controls.lib.vehicle_model import VehicleModel
+
+  CP = car.CarParams.new_message()
+  CP.steerLimitTimer, CP.mass, CP.rotationalInertia, CP.wheelbase = 0.4, 1909.0, 2813.0, 2.7
+  CP.centerToFront, CP.steerRatio, CP.tireStiffnessFront, CP.tireStiffnessRear = 2.7 * 0.41, 15.5, 80000.0, 90000.0
+  lt = CP.lateralTuning
+  lt.init("torque")
+  lt.torque.kp, lt.torque.ki, lt.torque.friction, lt.torque.latAccelFactor = 0.8, 0.2, 0.1, 2.0
+  ci = NS(lateral_plant=TiLateralPlant(600.0, 0.01),
+          torque_from_lateral_accel=lambda: (lambda la, tp: la / tp.latAccelFactor),
+          lateral_accel_from_torque=lambda: (lambda t, tp: t * tp.latAccelFactor))
+  ctrl = LatControlTorque(CP, ci, 0.01)
+  VM = VehicleModel(CP)
+  params = log.LiveParametersData.new_message()
+  toggles = NS(lat_damping=False, lat_commit_setpoint=False, lat_friction_comp=False,
+               lat_output_filter=False, lat_no_friction_relay=True, ti_steer_max=600.0)
+  fp = NS(lkasBlocked=False, lkasEffective=250.0, tiActive=True, columnTorque=0.0)
+  v = 20.0
+
+  def _eval_kp(base_kp, target_err_la):
+    ctrl.pid._k_p = [[0.0], [base_kp]]
+    ctrl.requested_lateral_accel_buffer.clear()
+    for _ in range(ctrl.LATACCEL_REQUEST_BUFFER_NUM_FRAMES):
+      ctrl.requested_lateral_accel_buffer.append(target_err_la)
+    CS = car.CarState.new_message()
+    CS.vEgo = v
+    CS.steeringAngleDeg = 0.0
+    _, _, pid_log = ctrl.update(True, CS, VM, params, False, target_err_la / (v * v), False, 0.25, None, None, toggles, fp)
+    return float(pid_log.mazdaDiagnostics.kp), float(pid_log.mazdaDiagnostics.error)
+
+  kp_lo, err_lo = _eval_kp(0.50, 0.05)
+  assert abs(err_lo) < ADAPTIVE_KP_ERR_LO and kp_lo == pytest.approx(0.50, abs=1e-9)
+
+  kp_mid, err_mid = _eval_kp(0.50, 0.23)
+  assert ADAPTIVE_KP_ERR_LO < abs(err_mid) < ADAPTIVE_KP_ERR_HI
+  assert 0.50 < kp_mid < ADAPTIVE_KP_HI
+
+  kp_hi, err_hi = _eval_kp(0.50, 0.60)
+  assert abs(err_hi) > ADAPTIVE_KP_ERR_HI and kp_hi == pytest.approx(ADAPTIVE_KP_HI, abs=1e-9)
+
+  kp_high_slider, _ = _eval_kp(0.90, 0.60)
+  assert kp_high_slider == pytest.approx(0.90, abs=1e-9)

@@ -43,6 +43,14 @@ FRICTION_DEADZONE = 0.04   # m/s^2 of error below which the friction term is off
 FRICTION_TORQUE = 0.08     # normalized torque of breakaway help at full error (was 0.10; 0.05 felt slightly sticky
                            # mid-curve with SteerKP=0.55 on 0000035f/360, dialed to 0.08 on 2026-11-30)
 
+# Error-adaptive proportional gain (plant branch). Uses the owner's SteerKP setting as the
+# calm floor on straights/gentle bends and ramps linearly up to ADAPTIVE_KP_HI as |error_lsf|
+# grows across [ADAPTIVE_KP_ERR_LO, ADAPTIVE_KP_ERR_HI], preserving corner-holding authority
+# when SteerKP is lowered for straight-road calm (e.g. 0.50-0.65 -> 0.85).
+ADAPTIVE_KP_HI = 0.85      # upper kp reached at ADAPTIVE_KP_ERR_HI
+ADAPTIVE_KP_ERR_LO = 0.15  # m/s^2 of |error_lsf| below which kp stays at the base setting
+ADAPTIVE_KP_ERR_HI = 0.45  # m/s^2 of |error_lsf| at which kp reaches ADAPTIVE_KP_HI
+
 # Stiction breaker. The rack does not answer a torque command until static friction lets go, and
 # measured over 482 stick-then-move events it wanted a median 30 counts more than it was getting
 # (p90 91) after sitting still for a median 0.8 s. These fire it only while that is happening.
@@ -252,10 +260,11 @@ class PlantPID(PIDController):
   def k_d(self):
     return self._gain(2, self._k_d)
 
-  def update(self, error, error_rate=0.0, speed=0.0, feedforward=0., freeze_integrator=False):
+  def update(self, error, error_rate=0.0, speed=0.0, feedforward=0., freeze_integrator=False, kp_override=None):
     # PIDController.update with np.clip -> np.float64(scalar_np.clip): the same steps in the same order
     self.speed = speed
-    self.p = self.k_p * float(error)
+    kp = self.k_p if kp_override is None else np.float64(kp_override)
+    self.p = kp * float(error)
     self.d = self.k_d * error_rate
     self.f = self.k_f * feedforward
 
@@ -452,6 +461,8 @@ class LatControlTorque(LatControl):
       self.lane_release.reset()
       self.friction_release.reset()
       self.plant.u_prev = 0.0
+      self.plant.update_online_alpha(0.0, v_ego, measurement, roll_compensation, 0.0, roll,
+                                     steering_rate_deg, steering_pressed, steer_limited_by_safety, active=False)
       self.break_frames = 0
       self.break_boost = 0.0
       pid_log.active = False
@@ -491,11 +502,23 @@ class LatControlTorque(LatControl):
 
     freeze_integrator = steer_limited_by_safety or steering_pressed or v_ego < 5
     integral_before = self.pid.i
+    base_kp = float(self.pid.k_p)
+    if base_kp < ADAPTIVE_KP_HI:
+      err_abs = abs(float(error_lsf))
+      if err_abs <= ADAPTIVE_KP_ERR_LO:
+        eff_kp = base_kp
+      elif err_abs >= ADAPTIVE_KP_ERR_HI:
+        eff_kp = ADAPTIVE_KP_HI
+      else:
+        eff_kp = base_kp + ((err_abs - ADAPTIVE_KP_ERR_LO) / (ADAPTIVE_KP_ERR_HI - ADAPTIVE_KP_ERR_LO)) * (ADAPTIVE_KP_HI - base_kp)
+    else:
+      eff_kp = base_kp
     output_lataccel = self.pid.update(error_lsf,
                                       -damp_rate,
                                       feedforward=ff,
                                       speed=v_ego,
-                                      freeze_integrator=freeze_integrator)
+                                      freeze_integrator=freeze_integrator,
+                                      kp_override=eff_kp)
 
     u_max = self.plant.ti_steer_max
     command = self.plant.inverse(output_lataccel, v_ego)
@@ -595,6 +618,8 @@ class LatControlTorque(LatControl):
 
     output_torque = command / u_max
     self.plant.u_prev = -command   # wire convention: actuators.steer is positive left
+    self.plant.update_online_alpha(-command, v_ego, measurement, roll_compensation, lat_accel_offset, roll,
+                                   steering_rate_deg, steering_pressed, steer_limited_by_safety, active=True)
 
     if self.out_filter_on > 0.5:
       pid_log.plantState = int(plant_state) + OUT_FILTER_FLAG   # so a drive can be split on it
@@ -648,7 +673,7 @@ class LatControlTorque(LatControl):
     diag.outputFilterBlend = float(self.out_filter_on)
     diag.command = float(command)
     diag.tiMax = float(u_max)
-    diag.kp = float(self.pid.k_p)
+    diag.kp = float(eff_kp)
     diag.ki = float(self.pid.k_i)
     diag.kd = float(self.pid.k_d)
     diag.accelOffset = float(lat_accel_offset)

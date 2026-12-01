@@ -36,6 +36,7 @@ The controller works in its own frame and handles signs at the call site.
 """
 # RUNTIME: runs in controlsd at 100 Hz; gc disabled (see docs/RUNTIME_CONSTRAINTS.md).
 # Per call: create no class or closure, keep no container without a bound, nothing that grows with drive time.
+import math
 import numpy as np
 
 from openpilot.selfdrive.controls.lib.scalar_np import Interp, clip as _clip, sign as _sign
@@ -65,6 +66,21 @@ DEAD_STOCK_REQ = 100.0  # counts of applied stock request
 DEAD_STOCK_CLEAR = 20.0 # counts: any real feedback revives it
 
 ALPHA_MIN, ALPHA_MAX = 0.75, 1.25   # bounds on the learned per-state gain multipliers (phase 2)
+
+# Direct online gain adaptation (proxy-free: tracks tire pressure, temperature, wear, and load
+# from actual vs predicted lateral acceleration during steady, loaded, low-bank curves).
+ONLINE_ALPHA_MIN = 0.88
+ONLINE_ALPHA_MAX = 1.12
+ONLINE_ALPHA_TAU = 60.0       # s of qualifying curve time
+ONLINE_ALPHA_DYN_TAU = 1.0    # s, matches the 1.0 s first-order steering lag (dyn_fit.py)
+ONLINE_ALPHA_V_MIN = 13.0     # m/s (~29 mph: above low-speed zone)
+ONLINE_ALPHA_ROLL_MAX = 0.04  # rad (~2.3 deg: reject heavily banked bends)
+ONLINE_ALPHA_U_MIN = 320.0    # counts: loaded corner, out of straight-road / knee region
+ONLINE_ALPHA_U_MAX = 560.0    # counts: below ceiling saturation
+ONLINE_ALPHA_RATE_MAX = 4.0   # deg/s: quasi-steady wheel (rejects fast transients)
+ONLINE_ALPHA_PRED_MIN = 0.90  # m/s^2: strong predicted lateral accel
+ONLINE_ALPHA_RAW_MIN = 0.75   # per-frame ratio clamp before EMA
+ONLINE_ALPHA_RAW_MAX = 1.25
 
 # plantState log codes. Bits 0-1 are the actuator state; everything above is a flag added to it so
 # a drive can be split on it afterwards. The full allocation is listed here because the flags are
@@ -108,6 +124,10 @@ class TiLateralPlant:
     self.e_used = 0.0             # stock torque assumed for this frame, counts (0 unless ramping in)
     self.u_prev = 0.0
     self._u_grid = np.arange(0.0, 601.0, 10.0)
+    self._a_dyn = 1.0 - math.exp(-self.dt / ONLINE_ALPHA_DYN_TAU)
+    self._a_est = 1.0 - math.exp(-self.dt / ONLINE_ALPHA_TAU)
+    self._pred_lp = 0.0
+    self.online_alpha_qual_s = 0.0
 
   def reset(self):
     """Back to first principles, for a fresh engagement: re-arm the ramp-in and give the stock path
@@ -119,6 +139,7 @@ class TiLateralPlant:
     self.dead_frames = 0
     self.e_used = 0.0
     self.u_prev = 0.0
+    self._pred_lp = 0.0
 
   # -- helpers -----------------------------------------------------------------------------------
   def set_multipliers(self, alpha_ti=1.0, alpha_stock=1.0):
@@ -235,6 +256,49 @@ class TiLateralPlant:
     u = float(u)
     u_abs = min(abs(u), self.ti_steer_max)
     return float(_sign(u) * (self._stock_la(u_abs, v) + self._ti_la(u_abs, v)))
+
+  def forward_base(self, u, v):
+    """Unscaled (alpha=1.0) steady-state lateral acceleration (m/s^2, +left) for u counts (+left)."""
+    u = float(u)
+    u_abs = min(abs(u), self.ti_steer_max)
+    stock = 0.0
+    if self.stock_active:
+      e = min(self.e_used, EFF_MAX) if self.ramp_in else min(K_EFF * u_abs, EFF_MAX)
+      stock = _GS_OF_V(v) * e
+    ti = (_Q_OF_V(v) * u_abs * max(u_abs, U_KNEE)) if self.ti_active else 0.0
+    return float(_sign(u) * (stock + ti))
+
+  def update_online_alpha(self, u_left, v, meas_right, roll_comp, lat_accel_offset, roll,
+                          steering_rate_deg, steering_pressed, steer_limited, active=True):
+    """Direct proxy-free online gain update from actual vs predicted lateral acceleration.
+    Updates only on steady, loaded, low-bank curves and keeps alpha bounded inside
+    [ONLINE_ALPHA_MIN, ONLINE_ALPHA_MAX]. Zero per-call allocations."""
+    if not active:
+      self._pred_lp = 0.0
+      return self.alpha_ti
+    pred_ss = self.forward_base(u_left, v)
+    self._pred_lp += self._a_dyn * (pred_ss - self._pred_lp)
+    net_left = -(float(meas_right) - float(roll_comp) - float(lat_accel_offset))
+    if (not steering_pressed and not steer_limited and not self.ramp_in
+        and float(v) >= ONLINE_ALPHA_V_MIN and abs(float(roll)) <= ONLINE_ALPHA_ROLL_MAX
+        and ONLINE_ALPHA_U_MIN <= abs(float(u_left)) <= ONLINE_ALPHA_U_MAX
+        and abs(float(steering_rate_deg)) <= ONLINE_ALPHA_RATE_MAX
+        and abs(self._pred_lp) >= ONLINE_ALPHA_PRED_MIN
+        and (net_left * self._pred_lp) > 0.0):
+      raw = abs(net_left) / abs(self._pred_lp)
+      if raw < ONLINE_ALPHA_RAW_MIN:
+        raw = ONLINE_ALPHA_RAW_MIN
+      elif raw > ONLINE_ALPHA_RAW_MAX:
+        raw = ONLINE_ALPHA_RAW_MAX
+      a = self.alpha_ti + self._a_est * (raw - self.alpha_ti)
+      if a < ONLINE_ALPHA_MIN:
+        a = ONLINE_ALPHA_MIN
+      elif a > ONLINE_ALPHA_MAX:
+        a = ONLINE_ALPHA_MAX
+      self.alpha_ti = a
+      self.alpha_stock = a
+      self.online_alpha_qual_s += self.dt
+    return self.alpha_ti
 
   def la_max(self, v):
     """What this car can actually do right now, at the ceiling and in the current actuator state.
