@@ -73,6 +73,8 @@ MIN_MPH = 20.0                   # no press of either kind below this speed, at 
 MPH = 0.44704
 GAS_MAX_S = 1.0                  # gas held longer than this stops the intervention
 GAS_RESUME_S = 0.5               # shorter gas: no tap starts while pressed nor until this long after it is released
+COAST_ABOVE_SET_MPH = 6.0        # do not start a SET_MINUS intervention while actual speed is far above set_mph (e.g. coasting
+                                 # after a gas override): Mazda cruise interprets SET- there as "reset set speed to current speed"
 OTHER_BUTTON_PAUSE_S = 2.0       # after RES / distance / mode / cancel
 PAUSE_S = 5.0                    # after the driver's own cruise button (owner: 30 s too long, then 2026-11-24 "10 seconds is still too long": 5 s)
 CLEAR_S = 2.0
@@ -768,7 +770,10 @@ class Curve:
     if trusted:
       self.trust_hold_since = None
     if ceil is not None and trusted and kind != "hold" and inp.mph >= MIN_MPH:
-      if not self.intervening() and ceil >= inp.set_mph:
+      corner_plan = plan.get("corner") if plan.get("corner") is not None else ceil
+      if not self.intervening() and (ceil >= inp.set_mph or int(corner_plan) >= inp.set_mph):
+        return self._idle_text(plan)
+      if not self.intervening() and inp.mph > inp.set_mph + COAST_ABOVE_SET_MPH:
         return self._idle_text(plan)
       if not self.intervening() or self.floor is None:
         # a new intervention: never more than MAX_SHED_MPH below the DRIVER'S OWN set speed  (kept across stops and resumes, so

@@ -40,8 +40,8 @@ FF_SMOOTH_SECONDS = 0.06   # low-pass on the request feeding the feedforward; th
                            # lateral accel steps at 20 Hz and the feedforward put every step on the wire
 FRICTION_DEADZONE = 0.04   # m/s^2 of error below which the friction term is off, so it stops
                            # chattering about noise (measured 250-330 sign flips/min without it)
-FRICTION_TORQUE = 0.05     # normalized torque of breakaway help at full error (was 0.10; halved 2026-11-30
-                           # after sim_v2 9-route + cold-day 00000352 gate: -30% wheel rev, -49% TI chatter, 0 bends lost)
+FRICTION_TORQUE = 0.08     # normalized torque of breakaway help at full error (was 0.10; 0.05 felt slightly sticky
+                           # mid-curve with SteerKP=0.55 on 0000035f/360, dialed to 0.08 on 2026-11-30)
 
 # Stiction breaker. The rack does not answer a torque command until static friction lets go, and
 # measured over 482 stick-then-move events it wanted a median 30 counts more than it was getting

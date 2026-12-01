@@ -1026,3 +1026,30 @@ def test_c1_car_side_raise_back_to_target_after_a_push_is_allowed_in_a_bend():
   # the bend begins; the planner asks for the raise back to the target 48: allowed (48 is the corner speed shown)
   run(curve, car, 1500, lambda f, c: plan(48, corner=48, dist=0.0), start=800, la_now=2.2, desired_la=2.2)
   assert car.set == 48
+
+
+def test_no_start_when_set_already_at_or_below_corner():
+  """Reproduces 0000035f gas-override episode: set=40, coasting at 53.2 mph, bend corner=41 (push ceil=35).
+  Cruise is already set below the corner speed, so SET_MINUS must NOT fire."""
+  c, car = C.Curve(), Car(53.2, 40)
+  run(c, car, 400, lambda f, car: plan(35, corner=41, dist=183.5))
+  assert not car.sent, f"unexpected taps when set_mph <= corner: {car.sent}"
+  assert c.state == "ready"
+
+
+def test_no_start_while_coasting_far_above_set_speed_after_gas_override():
+  """After lifting off gas while far above set_mph (54 vs 40), Mazda cruise resets set speed UP to current speed on SET-.
+  Do not start slowing until actual speed coasts within COAST_ABOVE_SET_MPH of set_mph, then intervene normally."""
+  c, car = C.Curve(), Car(54.0, 40)
+  # Hold speed artificially high (> 40 + COAST_ABOVE_SET_MPH) for 100 frames: must NOT tap SET_MINUS
+  for f in range(100):
+    car.mph = 52.0
+    b = c.step(f, C.Inputs(on=True, engaged=True, cruise_on=True, cruise_available=True,
+                           mph=car.mph, set_mph=car.set, brake=False, gas=False, lead=False,
+                           driver_button=False, counter=car.counter, plan=plan(29, corner=35, dist=200.0), plan_age=0.05))
+    assert b is None, f"must not send {b} while coasting far above set_mph"
+  # Once speed coasts down within COAST_ABOVE_SET_MPH of 40 (e.g. 44 mph), intervention starts normally
+  car.mph = 44.0
+  run(c, car, 800, lambda f, car: plan(29, corner=35, dist=200.0), start=100)
+  assert any(b == "SET_MINUS" for _, b in car.sent) and car.set < 40
+
