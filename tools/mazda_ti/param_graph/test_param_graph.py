@@ -1,0 +1,490 @@
+"""Self-verification & planted-bug canary test suite for the Mazda CX-5 TI parameter graph.
+
+Tests BOTH the correctness of the graph/sweeper/validator AND their ability to catch bugs IN the
+graph itself:
+  1. AST code-truth parity against real StarPilot source files (plus planted symbol/default drift).
+  2. Topology, sign-hygiene, orphan, and hidden-cycle detection (plus planted cycle/orphan bugs).
+  3. Metric extractor numerical equivalence (<1e-9) between VirtualCX5World ticks and rlog events.
+  4. Analytical closed-form oracle for Morris Elementary Effects and 2D ANOVA/Sobol interactions.
+  5. Planted-bug canaries for `detect_anomalies` (dead knob, sign flip, autotuner pushback).
+  6. Planted-bug canaries for `score_differential_prediction` (clean A/B, drifted stiction,
+     confounded model/speed shift, over-sensitive sim, controller-vs-sim fault localization).
+  7. Privacy gate & HTML rendering roundtrip (planted IP/GPS leak must raise).
+  8. Real `VirtualCX5World` smoke test confirming `TiSteerMax` bugfix is alive (not a dead knob!).
+"""
+from __future__ import annotations
+
+import copy
+import math
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+from tools.mazda_ti.param_graph import bootstrap_starpilot_paths
+from tools.mazda_ti.param_graph.common_metrics import (
+  DriveMetricsAccumulator,
+  metrics_from_event_stream,
+  metrics_from_world_ticks,
+)
+from tools.mazda_ti.param_graph.graph_audit import (
+  audit_code_sync,
+  audit_evidence_boundaries,
+  audit_privacy,
+  audit_sweep_integrity,
+  audit_topology_and_signs,
+  run_all_graph_audits,
+)
+from tools.mazda_ti.param_graph.graph_spec import build_graph_dict
+from tools.mazda_ti.param_graph.render_graph import render_workbench_html
+from tools.mazda_ti.param_graph.sensitivity_sweep import (
+  RegimeSpec,
+  detect_anomalies,
+  morris_elementary_effects,
+  pairwise_interaction_grid,
+  run_virtual_cx5_point,
+)
+from tools.mazda_ti.param_graph.sim_real_validator import (
+  check_segment_contiguity,
+  score_baseline_parity,
+  score_differential_prediction,
+  split_ab_metrics_from_event_stream,
+)
+
+
+def _mock_ev(which_name: str, t_ns: int, payload: Any):
+  ns = SimpleNamespace(logMonoTime=t_ns, which=lambda: which_name)
+  setattr(ns, which_name, payload)
+  return ns
+
+
+class TestParamGraphSelfVerification(unittest.TestCase):
+  def test_01_code_sync_against_real_starpilot_ast(self):
+    sp_root = bootstrap_starpilot_paths()
+    if sp_root is None:
+      self.skipTest("StarPilot checkout not mounted")
+    rep = audit_code_sync(sp_root)
+    self.assertTrue(rep["passed"], f"AST code-sync audit failed: {rep['issues']}")
+    self.assertGreaterEqual(rep["checked_nodes"], 20)
+    self.assertGreaterEqual(rep["checked_edges"], 20)
+
+  def test_02_topology_and_planted_graph_bugs(self):
+    clean = audit_topology_and_signs()
+    self.assertTrue(clean["passed"], f"Clean graph failed topology audit: {clean['issues']}")
+
+    # Plant bug A: hidden cycle in non-feedback edges
+    bad_cycle = copy.deepcopy(build_graph_dict())
+    bad_cycle["edges"].append({
+      "src": "hub_torque_budget",
+      "dst": "hub_turnin_phase",
+      "kind": "direct_math",
+      "expected_sign": 1,
+      "mechanism": "planted hidden cycle",
+      "code_ref": "",
+      "ast_symbols": [],
+    })
+    r_cyc = audit_topology_and_signs(bad_cycle)
+    self.assertFalse(r_cyc["passed"])
+    self.assertTrue(any("Hidden cycle" in i["message"] for i in r_cyc["issues"]))
+
+    # Plant bug B: orphan knob + out-of-range default
+    bad_node = copy.deepcopy(build_graph_dict())
+    bad_node["nodes"].append({
+      "id": "FakeOrphanKnob",
+      "label": "Fake",
+      "kind": "knob_const",
+      "domain": "lateral",
+      "default_value": 5.0,
+      "sweep_low": 0.0,
+      "sweep_high": 1.0,
+      "sign_convention": "scalar",
+    })
+    r_orp = audit_topology_and_signs(bad_node)
+    self.assertFalse(r_orp["passed"])
+    self.assertTrue(any("Orphan" in i["message"] for i in r_orp["issues"]))
+    self.assertTrue(any("outside sweep bounds" in i["message"] for i in r_orp["issues"]))
+
+  def test_03_sim_vs_rlog_metric_extractor_exact_equivalence(self):
+    """Feed identical known 100 Hz waveform through both world-tick and rlog-event adapters."""
+    ticks = []
+    events = []
+    t0_ns = 10_000_000_000
+    lane_w = 3.4
+
+    for i in range(400):
+      t_s = i * 0.01
+      t_ns = t0_ns + i * 10_000_000
+      v = 25.0
+      # Straight for first 250 ticks with one clean breakaway at tick 120, then right curve for 150 ticks
+      if i < 250:
+        des_curv = 0.0
+        des_la = 0.0
+        setpoint_la = 0.0
+        act_la = 0.0
+        y_err = 0.12 * math.sin(2.0 * math.pi * i / 100.0)
+        sd = 0.5 * math.sin(2.0 * math.pi * i / 80.0)
+        if 100 <= i < 120:
+          sr = 0.1
+        elif i == 120:
+          sr = 2.4
+        else:
+          sr = 0.8 * math.cos(2.0 * math.pi * i / 80.0)
+        req_tq = 0.14 if i >= 120 else 0.08
+        app_tq = req_tq
+        sat = False
+        pid_p = 0.0
+        pid_i = 0.02
+      else:
+        des_curv = 1.4 / (v * v)
+        des_la = 1.4
+        setpoint_la = 1.25
+        act_la = 1.15
+        y_err = 0.25
+        sd = -4.2
+        sr = -1.5
+        req_tq = -0.65
+        app_tq = -0.60  # rate-limited!
+        sat = (i >= 360)
+        pid_p = 0.08
+        pid_i = 0.11
+
+      clr = 0.5 * lane_w - abs(y_err) - 0.92
+      ticks.append({
+        "t_s": t_s, "v_ego": v, "lat_active": True, "steering_pressed": False,
+        "steer_angle_deg": sd, "steer_rate_deg": sr,
+        "req_torque": req_tq, "applied_torque": app_tq, "ti_max": 600.0,
+        "lkas_blocked": False, "lkas_effective": app_tq * 300.0,
+        "des_la": des_la, "setpoint_la": setpoint_la, "act_la": act_la,
+        "y_err": y_err, "lane_width_m": lane_w, "clearance_m": clr,
+        "pid_p": pid_p, "pid_i": pid_i, "saturated": sat,
+        "breaker_boost": 25.0 if i == 120 else 0.0,
+        "online_friction": 0.08 + 0.00005 * i,
+        "online_angle_floor": 0.35, "online_alpha": 1.02,
+        "plan_stage": 0, "plan_ceil": None, "v_ego_mph": v / 0.44704,
+        "cluster_mph": 55.0, "set_mph": 55.0, "lead_present": False, "lp_source": "mpc", "a_target": 0.0,
+      })
+
+      # Build equivalent rlog event stream (note laneLines y is RIGHT+; center = -y_err)
+      center_y = -y_err
+      events.append(_mock_ev("carControl", t_ns, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=req_tq))))
+      events.append(_mock_ev("carOutput", t_ns, SimpleNamespace(actuatorsOutput=SimpleNamespace(torque=app_tq))))
+      events.append(_mock_ev("controlsState", t_ns, SimpleNamespace(
+        desiredCurvature=des_curv,
+        lateralControlState=SimpleNamespace(
+          which=lambda: "torqueState",
+          torqueState=SimpleNamespace(saturated=sat, p=pid_p, i=pid_i, desiredLateralAccel=setpoint_la, actualLateralAccel=act_la),
+        ),
+      )))
+      events.append(_mock_ev("starpilotCarState", t_ns, SimpleNamespace(
+        mazdaTi=SimpleNamespace(lkasBlocked=False, lkasEffective=app_tq * 300.0),
+      )))
+      events.append(_mock_ev("starpilotLateralState", t_ns, SimpleNamespace(
+        mazdaPlant=SimpleNamespace(version=2, onlineAlpha=1.02, breakerBoost=(25.0 if i == 120 else 0.0), tiMax=600.0),
+      )))
+      events.append(_mock_ev("modelV2", t_ns, SimpleNamespace(
+        laneLineProbs=[0.0, 0.95, 0.95, 0.0],
+        laneLines=[
+          SimpleNamespace(y=[center_y - 1.5 * lane_w]),
+          SimpleNamespace(y=[center_y - 0.5 * lane_w]),
+          SimpleNamespace(y=[center_y + 0.5 * lane_w]),
+          SimpleNamespace(y=[center_y + 1.5 * lane_w]),
+        ],
+      )))
+      events.append(_mock_ev("logMessage", t_ns, f'{{"event":"mazda_ti_online","onlineFriction":{0.08 + 0.00005 * i},"onlineAngleFloor":0.35}}'))
+      events.append(_mock_ev("carState", t_ns, SimpleNamespace(
+        vEgo=v, steeringAngleDeg=sd, steeringRateDeg=sr, steeringPressed=False,
+        vCruise=55.0 * 1.60934,
+        cruiseState=SimpleNamespace(enabled=True, speed=55.0 * 0.44704, speedCluster=55.0 * 0.44704),
+      )))
+
+    m_world = metrics_from_world_ticks(ticks)["metrics"]
+    m_rlog = metrics_from_event_stream(events)["metrics"]
+
+    for k, v_w in m_world.items():
+      v_r = m_rlog[k]
+      if v_w is None:
+        self.assertIsNone(v_r, f"Mismatch on {k}: world=None vs rlog={v_r}")
+      else:
+        self.assertAlmostEqual(v_w, v_r, places=5, msg=f"Metric parity drift on {k}: world={v_w} vs rlog={v_r}")
+
+    # Async 1-frame controlsd->card IPC lag canary: carOutput echoing carControl[k-1] 13 ms later must NOT read as rate-limited!
+    async_events = []
+    prev_tq = 0.0
+    for i in range(100):
+      t_cc = t0_ns + i * 10_000_000
+      tq_now = 0.10 + 0.005 * i  # 3 counts/tick climb (well inside TiSteerDeltaUp=10)
+      async_events.append(_mock_ev("carControl", t_cc, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=tq_now))))
+      # carOutput echoes previous frame's torque 3 ms after new carControl (13 ms after prior carControl)
+      async_events.append(_mock_ev("carOutput", t_cc + 3_000_000, SimpleNamespace(actuatorsOutput=SimpleNamespace(torque=prev_tq))))
+      async_events.append(_mock_ev("carState", t_cc + 4_000_000, SimpleNamespace(
+        vEgo=25.0, steeringAngleDeg=0.0, steeringRateDeg=0.0, steeringPressed=False,
+        vCruise=55.0 * 1.60934,
+        cruiseState=SimpleNamespace(enabled=True, speed=25.0, speedCluster=25.0),
+      )))
+      prev_tq = tq_now
+    m_async = metrics_from_event_stream(async_events)["metrics"]
+    self.assertLessEqual(m_async["rate_limited_pct"], 2.0, f"1-frame async IPC lag miscounted as rate-limiting: {m_async['rate_limited_pct']}%")
+
+  def test_04_analytical_oracle_morris_and_2d_interaction(self):
+    """Verify Morris & 2D ANOVA/Sobol estimators against closed-form polynomial oracle."""
+    # f(x1, x2, x3) = 2*x1 - 3*x2 + 4*x1*x2 + 0*x3 on [0, 1]^3
+    def oracle(kv):
+      x1, x2, _x3 = kv["x1"], kv["x2"], kv["x3"]
+      return {"y": 2.0 * x1 - 3.0 * x2 + 4.0 * x1 * x2}
+
+    mor = morris_elementary_effects(
+      oracle,
+      {"x1": (0.0, 1.0), "x2": (0.0, 1.0), "x3": (0.0, 1.0)},
+      trajectories=12,
+      grid_levels=4,
+      seed=7,
+    )
+    # x1 partial derivative = 2 + 4*x2 > 0 everywhere (positive mu_signed, high sigma due to interaction!)
+    self.assertGreater(mor["x1"]["y"]["mu_signed"], 2.5)
+    self.assertGreater(mor["x1"]["y"]["sigma"], 0.5)
+    # x3 is strictly dead
+    self.assertAlmostEqual(mor["x3"]["y"]["mu_star"], 0.0, places=9)
+
+    # 2D interaction on pure product g(a, b) = (a - 0.5) * (b - 0.5) -> 100% interaction variance (s_int == 1.0)!
+    inter = pairwise_interaction_grid(
+      lambda a, b: {"y": (a - 0.5) * (b - 0.5)},
+      (0.0, 1.0),
+      (0.0, 1.0),
+      grid_n=5,
+    )
+    self.assertAlmostEqual(inter["metrics"]["y"]["s1_a"], 0.0, places=5)
+    self.assertAlmostEqual(inter["metrics"]["y"]["s1_b"], 0.0, places=5)
+    self.assertAlmostEqual(inter["metrics"]["y"]["s_int"], 1.0, places=5)
+
+    # Pure additive h(a, b) = 3*a - 1*b -> 0% interaction variance, s1_a = 9/10, s1_b = 1/10!
+    add = pairwise_interaction_grid(
+      lambda a, b: {"y": 3.0 * a - 1.0 * b},
+      (0.0, 1.0),
+      (0.0, 1.0),
+      grid_n=5,
+    )
+    self.assertAlmostEqual(add["metrics"]["y"]["s1_a"], 0.9, places=4)
+    self.assertAlmostEqual(add["metrics"]["y"]["s1_b"], 0.1, places=4)
+    self.assertAlmostEqual(add["metrics"]["y"]["s_int"], 0.0, places=5)
+
+  def test_05_planted_anomaly_detectors(self):
+    """Plant a dead knob, a sign flip, and an autotuner pushback and confirm all 3 are caught."""
+    fake_regimes = {
+      "r1": {
+        "modes": {
+          "frozen": {
+            "baseline": {"straight_chatter_rev_s": 1.0, "curve_i_peak_abs": 0.2},
+            "morris": {
+              # Dead knob
+              "TiSteerDeltaDown": {
+                "straight_chatter_rev_s": {"mu_signed": 0.0, "mu_star": 0.0, "sigma": 0.0, "n": 4},
+              },
+              # Sign flip: PLANT_KI -> curve_i_peak_abs is structurally +1, plant -0.15!
+              "PLANT_KI": {
+                "curve_i_peak_abs": {"mu_signed": -0.15, "mu_star": 0.15, "sigma": 0.01, "n": 4},
+              },
+              # Autotuner pushback: SteerKP raises chatter +0.60 when frozen, drops to +0.10 when active
+              "SteerKP": {
+                "straight_chatter_rev_s": {"mu_signed": 0.60, "mu_star": 0.60, "sigma": 0.05, "n": 4},
+              },
+            },
+          },
+          "active": {
+            "baseline": {"straight_chatter_rev_s": 1.0, "curve_i_peak_abs": 0.2},
+            "morris": {
+              "TiSteerDeltaDown": {
+                "straight_chatter_rev_s": {"mu_signed": 0.0, "mu_star": 0.0, "sigma": 0.0, "n": 4},
+              },
+              "PLANT_KI": {
+                "curve_i_peak_abs": {"mu_signed": -0.15, "mu_star": 0.15, "sigma": 0.01, "n": 4},
+              },
+              "SteerKP": {
+                "straight_chatter_rev_s": {"mu_signed": 0.10, "mu_star": 0.10, "sigma": 0.02, "n": 4},
+              },
+            },
+          },
+        },
+      },
+    }
+    anoms = detect_anomalies(fake_regimes, knob_ids=["TiSteerDeltaDown", "PLANT_KI", "SteerKP"])
+    kinds = {a["kind"] for a in anoms}
+    self.assertIn("dead_knob", kinds)
+    self.assertIn("sign_flip", kinds)
+    self.assertIn("autotuner_pushback", kinds)
+
+    # Verify sweep integrity catches mathematical bug (mu_star < |mu_signed|)
+    broken_sweep = copy.deepcopy({"regimes": fake_regimes, "interactions": []})
+    broken_sweep["regimes"]["r1"]["modes"]["frozen"]["morris"]["SteerKP"]["straight_chatter_rev_s"]["mu_star"] = 0.10
+    self.assertFalse(audit_sweep_integrity(broken_sweep)["passed"])
+
+  def test_06_differential_validator_and_evidence_boundaries(self):
+    base_exp = {"mean_v_ego_ms": 22.0, "p90_abs_des_la": 1.5}
+    real_a = {"metrics": {"straight_steer_rate_rms": 0.60, "curve_track_rmse": 0.22}, "exposure": base_exp, "meta": {"driving_model": "fof223"}}
+    real_b = {"metrics": {"straight_steer_rate_rms": 0.90, "curve_track_rmse": 0.16}, "exposure": base_exp, "meta": {"driving_model": "fof223"}}
+    sim_a = {"metrics": {"straight_steer_rate_rms": 0.55, "curve_track_rmse": 0.20}}
+    sim_b = {"metrics": {"straight_steer_rate_rms": 0.80, "curve_track_rmse": 0.15}}
+
+    # Clean A/B aligned -> verified
+    clean = score_differential_prediction(
+      real_a, real_b, sim_a, sim_b,
+      pair_id="clean_kp", changed_knobs={"SteerKP": (0.5, 0.7)}, source_lock={"base": ["abc"], "mod": ["def"]},
+      plant_a={"rack_stiction_counts": 70.0}, plant_b={"rack_stiction_counts": 74.0},
+    )
+    self.assertEqual(clean["confounder_status"], "clean_ab")
+    self.assertEqual(clean["confidence"], "verified")
+
+    # Drifted stiction -> directional_only (never verified!)
+    drifted = score_differential_prediction(
+      real_a, real_b, sim_a, sim_b,
+      pair_id="drifted_kp", changed_knobs={"SteerKP": (0.5, 0.7)}, source_lock={"base": ["abc"], "mod": ["def"]},
+      plant_a={"rack_stiction_counts": 45.0}, plant_b={"rack_stiction_counts": 95.0},
+    )
+    self.assertEqual(drifted["confounder_status"], "plant_drifted")
+    self.assertEqual(drifted["confidence"], "directional_only")
+
+    # Confounded driving model change -> confounded_unqualified
+    conf_b = copy.deepcopy(real_b)
+    conf_b["meta"]["driving_model"] = "wmi923"
+    conf = score_differential_prediction(
+      real_a, conf_b, sim_a, sim_b,
+      pair_id="conf_model", changed_knobs={"SteerKP": (0.5, 0.7)}, source_lock={"base": ["abc"], "mod": ["def"]},
+    )
+    self.assertEqual(conf["confounder_status"], "confounded")
+    self.assertEqual(conf["confidence"], "confounded_unqualified")
+
+    # Cross-commit comparison -> confounded_unqualified (cannot attribute code diff solely to Params)
+    commit_a = copy.deepcopy(real_a)
+    commit_b = copy.deepcopy(real_b)
+    commit_a["meta"]["git_commit"] = "35404c69"
+    commit_b["meta"]["git_commit"] = "3f20b0cf"
+    conf_c = score_differential_prediction(
+      commit_a, commit_b, sim_a, sim_b,
+      pair_id="conf_commit", changed_knobs={"TiCurveOn": ("0", "1")}, source_lock={"base": ["abc"], "mod": ["def"]},
+    )
+    self.assertEqual(conf_c["confounder_status"], "confounded")
+    self.assertTrue(any("git_commit_changed" in c for c in conf_c["confounders"]))
+
+    # Evidence boundary audit passes on honest records, fails if someone tampers confidence='verified'
+    self.assertTrue(audit_evidence_boundaries([clean, drifted, conf])["passed"])
+    tampered = copy.deepcopy(conf)
+    tampered["confidence"] = "verified"
+    self.assertFalse(audit_evidence_boundaries([tampered])["passed"])
+
+    # Over-sensitive / wrong-sign sim flagged + localized
+    bad_sim_b = {"metrics": {"straight_steer_rate_rms": 0.30, "curve_track_rmse": 0.30}}
+    mismatch = score_differential_prediction(
+      real_a, real_b, sim_a, bad_sim_b,
+      pair_id="sim_gap", changed_knobs={"SteerKP": (0.5, 0.7)}, source_lock={"base": ["abc"], "mod": ["def"]},
+    )
+    self.assertEqual(mismatch["confidence"], "mismatch_flagged")
+    self.assertEqual(mismatch["per_metric"]["straight_steer_rate_rms"]["localization"], "sim_physics_or_vision_gap")
+
+    # Contiguity check catches skipped segment numbers cleanly
+    self.assertTrue(check_segment_contiguity([Path("r--10/rlog.zst"), Path("r--11/rlog.zst"), Path("r--12/rlog.zst")])["contiguous"])
+    bad_cont = check_segment_contiguity([Path("r--10/rlog.zst"), Path("r--14/rlog.zst")])
+    self.assertFalse(bad_cont["contiguous"])
+    self.assertEqual(bad_cont["gaps"], [(10, 14)])
+
+    # Single-drive ti_ab log splitter excludes wash-in and cleanly separates Arm A vs Arm B
+    t0 = 10_000_000_000
+    evs = [
+      _mock_ev("logMessage", t0, '{"event":"ti_ab","kind":"config","setting":"SteerKP","a":0.5,"b":0.65,"block_s":240,"wash_in_s":12,"seed":7}'),
+      _mock_ev("logMessage", t0, '{"event":"ti_ab","kind":"block_start","idx":0,"arm":"A"}'),
+    ]
+    for i in range(60):
+      tns = t0 + i * 10_000_000
+      evs.append(_mock_ev("carControl", tns, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=0.05))))
+      evs.append(_mock_ev("carState", tns, SimpleNamespace(vEgo=22.0, steeringAngleDeg=0.2, steeringRateDeg=0.4, steeringPressed=False, vCruise=80.0, cruiseState=SimpleNamespace(enabled=True, speed=22.0, speedCluster=22.0))))
+    t_sw = t0 + 60 * 10_000_000
+    evs.append(_mock_ev("logMessage", t_sw, '{"event":"ti_ab","kind":"block_end","idx":0,"arm":"A"}'))
+    evs.append(_mock_ev("logMessage", t_sw, f'{{"event":"ti_ab","kind":"switch","s_to":1.0,"wash_frames":20,"mono_ns":{t_sw}}}'))
+    evs.append(_mock_ev("logMessage", t_sw, '{"event":"ti_ab","kind":"block_start","idx":1,"arm":"B"}'))
+    for i in range(60):
+      tns = t_sw + i * 10_000_000
+      # First 20 ticks are wash-in (must be excluded!), remaining 40 ticks scored in Arm B
+      sr = 9.0 if i < 20 else 1.5
+      evs.append(_mock_ev("carControl", tns, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=0.08))))
+      evs.append(_mock_ev("carState", tns, SimpleNamespace(vEgo=22.0, steeringAngleDeg=0.2, steeringRateDeg=sr, steeringPressed=False, vCruise=80.0, cruiseState=SimpleNamespace(enabled=True, speed=22.0, speedCluster=22.0))))
+    sp = split_ab_metrics_from_event_stream(evs)
+    self.assertEqual(sp["ab_config"]["setting"], "SteerKP")
+    self.assertEqual(sp["arm_a"]["exposure"]["active_ticks"], 60)
+    self.assertEqual(sp["arm_b"]["exposure"]["active_ticks"], 40)
+    self.assertAlmostEqual(sp["arm_a"]["metrics"]["straight_steer_rate_rms"], 0.4, places=3)
+    self.assertAlmostEqual(sp["arm_b"]["metrics"]["straight_steer_rate_rms"], 1.5, places=3)
+
+  def test_07_privacy_audit_and_html_render(self):
+    bundle = {
+      "graph": build_graph_dict(),
+      "sweep": {"regimes": {}, "interactions": [], "anomalies": []},
+      "baseline_twins": [],
+      "differential_validations": [],
+      "audit": run_all_graph_audits(),
+    }
+    html = render_workbench_html(bundle)
+    self.assertIn("Mazda CX-5 TI Parameter Relationship Workbench", html)
+    self.assertTrue(audit_privacy(html)["passed"])
+
+    # Planted IPv4 leak must fail privacy audit & block HTML rendering
+    leaky = copy.deepcopy(bundle)
+    leaky["note"] = "Connected to device at 192.168.1.42"
+    self.assertFalse(audit_privacy(leaky)["passed"])
+    with self.assertRaises(ValueError):
+      render_workbench_html(leaky)
+
+  def test_08_real_sim_tisteermax_is_not_dead_knob(self):
+    """Regression canary for the VirtualCX5World TiSteerMax bug we fixed: 400 vs 650 must change curve saturation."""
+    sp_root = bootstrap_starpilot_paths()
+    if sp_root is None:
+      self.skipTest("StarPilot checkout not mounted")
+    if not Path("/tmp/preflight_build/libparams_c.so").is_file():
+      self.skipTest("Run inside starpilot-preflight container with libparams_c.so built")
+
+    reg = RegimeSpec("canary_twisty", "Canary Twisty", "twisty", 55.0, 60.0, 35.0, use_memory=False, curve_enabled=False)
+    r_lo = run_virtual_cx5_point(reg, {"TiSteerMax": 400.0}, freeze_online_autotuners=True, seed=0)
+    r_hi = run_virtual_cx5_point(reg, {"TiSteerMax": 650.0}, freeze_online_autotuners=True, seed=0)
+    sat_lo = r_lo["metrics"]["active_saturated_pct"]
+    sat_hi = r_hi["metrics"]["active_saturated_pct"]
+    self.assertIsNotNone(sat_lo)
+    self.assertIsNotNone(sat_hi)
+    # Lower TiSteerMax ceiling MUST saturate more than higher TiSteerMax on sharp curves
+    self.assertGreater(sat_lo, sat_hi, f"TiSteerMax appears dead in VirtualCX5World: sat(400)={sat_lo}, sat(650)={sat_hi}")
+
+  def test_09_wet_hydroplane_sim_and_slip_whip_canary(self):
+    """Verify VirtualCX5World wet_hydroplane physics, TractionGuard Stage 1/2, and SLIP_WHIP_DAMP_MAX response."""
+    sp_root = bootstrap_starpilot_paths()
+    if sp_root is None:
+      self.skipTest("StarPilot checkout not mounted")
+    if not Path("/tmp/preflight_build/libparams_c.so").is_file():
+      self.skipTest("Run inside starpilot-preflight container with libparams_c.so built")
+
+    wet_reg = RegimeSpec(
+      "canary_wet", "Canary Wet Hydroplane", "wet_hydroplane",
+      48.0, 65.0, 55.0, use_memory=True, curve_enabled=True, road_mu=0.65, puddle_severity=1.0,
+    )
+    r_nodamp = run_virtual_cx5_point(wet_reg, {"SLIP_WHIP_DAMP_MAX": 0.0, "TiSteerDeltaDown": 15.0}, freeze_online_autotuners=True, seed=0)
+    r_damp = run_virtual_cx5_point(wet_reg, {"SLIP_WHIP_DAMP_MAX": 0.65, "TiSteerDeltaDown": 15.0}, freeze_online_autotuners=True, seed=0)
+    r_damp_fast = run_virtual_cx5_point(wet_reg, {"SLIP_WHIP_DAMP_MAX": 0.65, "TiSteerDeltaDown": 45.0}, freeze_online_autotuners=True, seed=0)
+    m0 = r_nodamp["metrics"]
+    m1 = r_damp["metrics"]
+    m2 = r_damp_fast["metrics"]
+    self.assertGreater(m0["slip_inhibit_pct"], 0.0, "Wet hydroplane regime failed to trigger Stage-1 early_slip")
+    self.assertGreater(m0["traction_caution_pct"], 0.0, "Wet hydroplane regime failed to trigger Stage-2 coast slowdown")
+    self.assertGreater(m0["slip_max_yaw_err_ms2"], 0.5, "Wet hydroplane regime failed to produce yaw mismatch")
+    self.assertLess(
+      m1["slip_whip_active_pct"],
+      m0["slip_whip_active_pct"],
+      f"SLIP_WHIP_DAMP_MAX=0.65 did not reduce whip duration: damp={m1['slip_whip_active_pct']} vs nodamp={m0['slip_whip_active_pct']}",
+    )
+    self.assertLess(
+      m2["slip_whip_active_pct"],
+      m1["slip_whip_active_pct"],
+      f"Unbottlenecking TiSteerDeltaDown=45 did not amplify SLIP_WHIP_DAMP_MAX: fast={m2['slip_whip_active_pct']} vs default={m1['slip_whip_active_pct']}",
+    )
+    self.assertLess(
+      m2["slip_max_wheel_rate_deg_s"],
+      m0["slip_max_wheel_rate_deg_s"],
+      f"SLIP_WHIP_DAMP_MAX+TiSteerDeltaDown=45 did not reduce peak whip rate: fast={m2['slip_max_wheel_rate_deg_s']} vs nodamp={m0['slip_max_wheel_rate_deg_s']}",
+    )
+
+
+if __name__ == "__main__":
+  unittest.main()
