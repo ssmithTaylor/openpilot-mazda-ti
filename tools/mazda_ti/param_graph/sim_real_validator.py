@@ -888,12 +888,14 @@ def validate_single_drive_ab(
   rlog_paths: Iterable[str | Path],
   *,
   pair_id: str = "oncar_ab_drive",
-  max_duration_s: float = 300.0,
+  max_duration_s: float = 480.0,
+  max_sim_segments: int = 8,
   seed: int = 0,
   starpilot_root: str | Path | None = None,
 ) -> dict[str, Any]:
   """Validate a single on-car `ti_ab` A/B alternation drive against VirtualCX5World (true clean A/B!)."""
   bootstrap_starpilot_paths(starpilot_root)
+  import json
   import zstandard as zstd
   from openpilot.cereal import log
   from openpilot.starpilot.mazda_ti.preflight import world_physics as wp
@@ -903,13 +905,40 @@ def validate_single_drive_ab(
     raise FileNotFoundError("No readable rlog/qlog files found for single-drive A/B validation.")
 
   dctx = zstd.ZstdDecompressor()
+  seg_ab_indices: list[int] = []
+  done_block_ranges: list[tuple[int, int]] = []
+  cur_block_start_idx: int | None = None
 
   def _iter_events():
-    for path in paths:
+    nonlocal cur_block_start_idx
+    for idx, path in enumerate(paths):
+      seg_has_ab = False
       with path.open("rb") as fh:
         raw = dctx.stream_reader(fh).read() if path.suffix == ".zst" else fh.read()
       for ev in log.Event.read_multiple_bytes(raw):
+        if ev.which() == "logMessage":
+          rm = str(getattr(ev, "logMessage", ""))
+          if "ti_ab" in rm:
+            try:
+              obj = json.loads(rm)
+              ctx = obj.get("msg") if isinstance(obj.get("msg"), dict) else obj
+              if isinstance(ctx, dict) and ctx.get("event") == "ti_ab":
+                kind = ctx.get("kind")
+                if kind == "block_start":
+                  cur_block_start_idx = idx
+                  seg_has_ab = True
+                elif kind == "block_end":
+                  seg_has_ab = True
+                  if ctx.get("reason") == "done" and cur_block_start_idx is not None:
+                    done_block_ranges.append((cur_block_start_idx, idx))
+                  cur_block_start_idx = None
+                elif kind == "hb" and ctx.get("block") is not None:
+                  seg_has_ab = True
+            except Exception:
+              pass
         yield ev
+      if seg_has_ab:
+        seg_ab_indices.append(idx)
 
   split = split_ab_metrics_from_event_stream(_iter_events())
   ab_cfg = split["ab_config"]
@@ -920,10 +949,23 @@ def validate_single_drive_ab(
   val_a = float(ab_cfg["a"])
   val_b = float(ab_cfg["b"])
 
-  str_paths = [str(p) for p in paths]
-  track = wp.extract_road_from_rlog(str_paths, name=pair_id)
-  plant = wp.fit_plant_from_rlog(str_paths)
-  sess = wp.extract_settings_from_rlog(str_paths)
+  # Slice simulator road & plant fit to the cleanest contiguous active A/B blocks (preferring completed `done` blocks
+  # so town pullout / pre-A/B segments are excluded from VirtualCX5World comparison).
+  if done_block_ranges:
+    start_idx = done_block_ranges[0][0]
+    end_idx = min(done_block_ranges[-1][1], start_idx + max(1, int(max_sim_segments)) - 1)
+    sim_paths = paths[start_idx:end_idx + 1]
+  elif seg_ab_indices:
+    start_idx = seg_ab_indices[0]
+    end_idx = min(seg_ab_indices[-1], start_idx + max(1, int(max_sim_segments)) - 1)
+    sim_paths = paths[start_idx:end_idx + 1]
+  else:
+    sim_paths = paths[:max(1, int(max_sim_segments))]
+
+  str_sim_paths = [str(p) for p in sim_paths]
+  track = wp.extract_road_from_rlog(str_sim_paths, name=pair_id)
+  plant = wp.fit_plant_from_rlog(str_sim_paths)
+  sess = wp.extract_settings_from_rlog(str_sim_paths)
 
   mean_v_ms = split["arm_a"]["exposure"].get("mean_v_ego_ms") or split["arm_b"]["exposure"].get("mean_v_ego_ms") or 22.0
   init_mph = float(np.clip(float(mean_v_ms) / MPH, 25.0, 75.0))
@@ -956,7 +998,7 @@ def validate_single_drive_ab(
   params_b = {**sess.params, setting: str(val_b)}
   cmd_deltas = None
   try:
-    cmd_deltas = compute_open_loop_command_deltas(paths[:3], params_a, params_b, starpilot_root=starpilot_root)
+    cmd_deltas = compute_open_loop_command_deltas(sim_paths[:4], params_a, params_b, starpilot_root=starpilot_root)
   except Exception:
     cmd_deltas = None
 
@@ -974,4 +1016,9 @@ def validate_single_drive_ab(
   )
   res["ab_config"] = ab_cfg
   res["arm_exposure"] = {"A": split["arm_a"]["exposure"], "B": split["arm_b"]["exposure"]}
+  res["sim_segments"] = check_segment_contiguity(sim_paths)["segment_numbers"]
+  res["fitted_plant"] = asdict(plant)
+  res["cmd_replay_deltas"] = cmd_deltas
+  res["real_metrics"] = {"A": split["arm_a"]["metrics"], "B": split["arm_b"]["metrics"]}
+  res["sim_metrics"] = {"A": sim_a["metrics"], "B": sim_b["metrics"]}
   return res

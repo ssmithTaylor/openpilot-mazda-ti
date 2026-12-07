@@ -449,18 +449,26 @@ def metrics_from_world_ticks(ticks: Iterable[Mapping[str, Any]]) -> dict[str, An
 
 
 def expand_rlog_inputs(patterns: Iterable[str | Path]) -> list[Path]:
-  """Expand files, globs, or directories to sorted unique `rlog.zst` (fallback `qlog.zst`) paths."""
+  """Expand files, globs, or directories to numerically sorted unique `rlog.zst` (fallback `qlog.zst`) paths."""
+  def _seg_sort_key(path: Path) -> tuple[str, int, str]:
+    parent_name = path.parent.name
+    if "--" in parent_name:
+      prefix, tail = parent_name.rsplit("--", 1)
+      if tail.isdigit():
+        return (prefix, int(tail), str(path))
+    return (parent_name, -1, str(path))
+
   out: list[Path] = []
   for raw in patterns:
     p = Path(raw)
     if p.is_dir():
-      rlogs = sorted(p.rglob("rlog.zst"))
-      qlogs = sorted(p.rglob("qlog.zst"))
+      rlogs = sorted(p.rglob("rlog.zst"), key=_seg_sort_key)
+      qlogs = sorted(p.rglob("qlog.zst"), key=_seg_sort_key)
       out.extend(rlogs if rlogs else qlogs)
     elif p.is_file():
       out.append(p)
     else:
-      out.extend(Path(m) for m in sorted(glob.glob(str(raw))))
+      out.extend(sorted((Path(m) for m in glob.glob(str(raw))), key=_seg_sort_key))
   seen: set[Path] = set()
   uniq: list[Path] = []
   for item in out:

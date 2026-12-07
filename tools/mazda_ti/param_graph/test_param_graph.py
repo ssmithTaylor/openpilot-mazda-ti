@@ -17,12 +17,14 @@ from __future__ import annotations
 import copy
 import math
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 
 from tools.mazda_ti.param_graph import bootstrap_starpilot_paths
 from tools.mazda_ti.param_graph.common_metrics import (
   DriveMetricsAccumulator,
+  expand_rlog_inputs,
   metrics_from_event_stream,
   metrics_from_world_ticks,
 )
@@ -598,6 +600,41 @@ class TestParamGraphSelfVerification(unittest.TestCase):
     # Planted privacy leak must be blocked by format_query_markdown
     with self.assertRaises(ValueError):
       format_query_markdown("summary", {"note": "ssh 192.168.1.50"})
+
+  def test_11_numeric_rlog_sort_and_sas_noise_chatter_canary(self):
+    """Verify expand_rlog_inputs sorts segments numerically and sas_noise_deg activates realistic SteerKP chatter."""
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      for seg in (10, 2, 0, 11, 1):
+        d = root / f"00000028--deadbeef--{seg}"
+        d.mkdir(parents=True)
+        (d / "rlog.zst").write_bytes(b"")
+      found = expand_rlog_inputs([root])
+      nums = [int(p.parent.name.rsplit("--", 1)[1]) for p in found]
+      self.assertEqual(nums, [0, 1, 2, 10, 11])
+
+    sp_root = bootstrap_starpilot_paths()
+    if sp_root is None or not Path("/tmp/preflight_build/libparams_c.so").is_file():
+      return
+
+    from openpilot.starpilot.mazda_ti.preflight import world_physics as wp
+    plant_noisy = wp.RlogPlantConfig(sas_noise_deg=0.07)
+    reg = RegimeSpec(
+      "canary_sas_chatter", "Canary SAS Chatter", "highway",
+      50.0, 60.0, 20.0, use_memory=False, curve_enabled=False,
+    )
+    r_quiet = run_virtual_cx5_point(reg, {"SteerKP": 0.50}, freeze_online_autotuners=True, seed=0)
+    r_noisy_a = run_virtual_cx5_point(
+      reg, {"SteerKP": 0.50}, freeze_online_autotuners=True, base_plant=plant_noisy, seed=0,
+    )
+    r_noisy_b = run_virtual_cx5_point(
+      reg, {"SteerKP": 0.65}, freeze_online_autotuners=True, base_plant=plant_noisy, seed=0,
+    )
+    ch_q = r_quiet["metrics"]["straight_chatter_rev_s"]
+    ch_a = r_noisy_a["metrics"]["straight_chatter_rev_s"]
+    ch_b = r_noisy_b["metrics"]["straight_chatter_rev_s"]
+    self.assertGreater(ch_a, ch_q + 1.0, f"sas_noise_deg=0.07 did not reproduce straight chatter: {ch_a} vs {ch_q}")
+    self.assertGreater(ch_b - ch_a, 0.5, f"SteerKP 0.50->0.65 chatter delta too small under SAS noise: {ch_a} -> {ch_b}")
 
 
 if __name__ == "__main__":
