@@ -24,7 +24,7 @@ Use this reference whenever tuning Mazda CX-5 TI parameters, answering parameter
 **Do NOT eyeball raw 1 MB `bundle.json` files or guess parameter couplings from memory.** Always query via `tools.mazda_ti.param_graph.cli` (auto-loads `C:\Temp\param_graph\bundle.json`, supports `--bundle <path>` and `--format md|json`, privacy-audited on every call):
 
 ```powershell
-# 1. Orient: graph size, self-audit status, hubs, regimes, 2D surfaces, and twin parity
+# 1. Orient: graph size, self-audit status, provenance/staleness warning, hubs, regimes, 2D surfaces, and twin parity
 python -m tools.mazda_ti.param_graph.cli summary
 
 # 2. Explain any knob, plant state, hub, autotuner, or metric (code anchor, edges, Active vs Frozen Morris, 2D couplings)
@@ -54,14 +54,14 @@ Use `--format json` when chaining results into scripts or subagents, and `--form
 
 ## 3. Mandatory Agent Interpretation & Evidence Guardrails
 
-1. **Audit before trusting:** Check `summary` shows `passed=True (issues=0)`. After any StarPilot tuning/controller constant edit, run `python -m tools.mazda_ti.param_graph.cli audit --starpilot F:/repos/starpilot` — AST code-sync catches stale defaults or renamed symbols immediately.
+1. **Audit & check provenance before trusting:** Check `summary` shows `passed=True (issues=0)` and no `stale_bundle_warning` (bundles embed `provenance` with `starpilot_commit`, `generated_at_utc`, and key file SHA-256 digests; `summary` and `sim-real` warn automatically if live StarPilot HEAD diverges). After any StarPilot tuning/controller constant edit, run `python -m tools.mazda_ti.param_graph.cli --starpilot F:/repos/starpilot audit` — AST code-sync catches stale defaults or renamed symbols immediately.
 2. **Always check Active vs. Frozen pushback:** Online autotuners (`auto_online_friction`, `auto_online_floor`, `auto_online_alpha`) often absorb or reverse static prior changes (e.g., `PLANT_ANGLE_FLOOR_DEG` on twisty roads). Never recommend a knob change without checking `explain` / `what-if` for `autotuner_pushback`.
 3. **Never extrapolate linearly across high `S_int` or high `sigma/mu*`:** When `what-if` warns of nonlinearity or strong 2D coupling, always inspect `interactions` for corner cliffs (for example, `SLIP_WHIP_DAMP_MAX × TiSteerDeltaDown` has a strong sweet spot at `0.50–0.65 × 25–30`, but maxing both to `0.85 × 40` causes a curve push-wide cliff with `S_int = 0.49`).
 4. **Separate evidence tiers explicitly:**
    - `what-if`, `rank`, and `interactions` are **closed-loop `VirtualCX5World` simulation** evidence — never present them as proven on-road outcomes.
-   - Check `sim-real` before relying on any metric: dry rural baseline parity is `70.0%` (`dry_fof223_seg11_13`), while `straight_chatter_rev_s`, `breaker_active_pct`, and unmodeled wet puddles remain divergent.
-   - Never promote `confounded_unqualified` (e.g., `git_commit_changed`, speed/model shift) or `plant_drifted` (`stiction_drift > 20 counts`) comparisons to `verified`.
-5. **Privacy is non-negotiable:** `audit_privacy` blocks forbidden fields (`lat`, `lon`, IPv4, dongle IDs, VINs, tokens) from bundles, HTML, and query outputs; never bypass it.
+   - Check live parity via `cli.py sim-real` before relying on any metric: for example, dry rural baseline parity reached `76.7%` (`dry_fof223_seg11_13`), while `straight_chatter_rev_s`, `breaker_active_pct`, and unmodeled wet puddles remain divergent.
+   - Never promote `confounded_unqualified` (e.g., `git_commit_changed`, speed/model shift), `plant_drifted` (`stiction_drift > 20 counts`), underpowered (`active_comparisons < 3`), or `qlog_decimated` comparisons to `verified`.
+5. **Privacy is non-negotiable:** `audit_privacy` acts as a hard publication gate across queries (JSON and Markdown), sweeps, validations, `attach`, and HTML renders — blocking forbidden fields (`lat`, `lon`, IPv4, dongle IDs, VINs, auth/API tokens) without writing files or leaking values; never bypass it.
 
 ---
 
@@ -88,7 +88,10 @@ docker run --rm -e OPENPILOT_PARAMS_LIB=/tmp/preflight_build/libparams_c.so `
   -v F:/repos/openpilot-mazda-ti:/work:ro -v F:/repos/starpilot:/starpilot:ro `
   -v E:/openpilot-mazda-ti-data:/data:ro -v C:/Temp/param_graph:/out `
   -v C:/Temp/preflight_build:/tmp/preflight_build:ro -w /work starpilot-preflight:latest `
-  python3 -m tools.mazda_ti.param_graph.cli validate-ab --rlogs /data/<ab_route_folder> --pair-id steerkp_050_065 --out /out/ab_result.json
+  python3 -m tools.mazda_ti.param_graph.cli validate-ab --rlogs /data/<ab_route_folder> --pair-id steerkp_050_065 --max-sim-segments 8 --out /out/ab_result.json
+
+# Attach scored A/B and/or baseline twin JSONs into an existing bundle, re-audit, and re-render HTML (native Python)
+python -m tools.mazda_ti.param_graph.cli attach --bundle C:/Temp/param_graph/bundle.json --ab C:/Temp/param_graph/ab_result.json --html C:/Temp/param_graph/workbench.html
 ```
 
 For full baseline dry and wet-road hydroplaning findings, see [FINDINGS_REPORT.md](../../../tools/mazda_ti/param_graph/FINDINGS_REPORT.md).

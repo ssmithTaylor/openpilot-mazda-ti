@@ -27,18 +27,60 @@ FORBIDDEN_PRIVACY_KEYS = frozenset({
   "lat", "lon", "lng", "latitude", "longitude",
   "gps", "gps_lat", "gps_lon", "dongle_id", "dongleid",
   "vin", "ssh_key", "private_key", "auth_token", "ip_address",
+  "access_token", "refresh_token", "id_token", "api_key", "apikey",
+  "password", "passwd", "secret", "client_secret",
+  "authorization", "bearer", "cookie",
 })
 
-_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_VERSION_KEY_NAMES = frozenset({"version", "schema_version", "app_version"})
+_IPV4_RE = re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])")
 _COORD_RE = re.compile(r"(?:lat|latitude)\s*[:=]\s*-?\d+\.\d+", re.IGNORECASE)
+_CPP_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _is_version_key(key_name: str) -> bool:
+  low = key_name.lower()
+  return low in _VERSION_KEY_NAMES or low.endswith("version")
+
+
+def _contains_realistic_ipv4(text: str) -> bool:
+  for m in _IPV4_RE.finditer(text):
+    ip = m.group(0)
+    parts = ip.split(".")
+    try:
+      octets = [int(p) for p in parts]
+    except ValueError:
+      continue
+    if any(o < 0 or o > 255 for o in octets):
+      continue
+    # Skip 0.x.y.z semver-like dotted version strings (e.g. "0.9.7.10") unless exact 0.0.0.0
+    if octets[0] == 0 and ip != "0.0.0.0":
+      continue
+    return True
+  return False
 
 
 def _eval_numeric_literal(node: ast.AST) -> float | None:
   if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
     return float(node.value)
-  if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+  if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
     inner = _eval_numeric_literal(node.operand)
-    return (-inner) if inner is not None else None
+    if inner is None:
+      return None
+    return (-inner) if isinstance(node.op, ast.USub) else (+inner)
+  if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+    left = _eval_numeric_literal(node.left)
+    right = _eval_numeric_literal(node.right)
+    if left is None or right is None:
+      return None
+    if isinstance(node.op, ast.Add):
+      return left + right
+    if isinstance(node.op, ast.Sub):
+      return left - right
+    if isinstance(node.op, ast.Mult):
+      return left * right
+    if isinstance(node.op, ast.Div):
+      return (left / right) if abs(right) > 1e-18 else None
   return None
 
 
@@ -116,23 +158,67 @@ def _collect_identifiers_in_scope(tree: ast.Module, scope_name: str) -> set[str]
         ids.add(sub.arg)
       elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         ids.add(sub.name)
-      elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-        ids.add(sub.value)
+      elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+        for alias in sub.names:
+          if alias.name:
+            ids.add(alias.name)
+            ids.add(alias.name.split(".")[-1])
+          if alias.asname:
+            ids.add(alias.asname)
   return ids
 
 
-def audit_code_sync(starpilot_root: str | Path) -> dict[str, Any]:
+def _collect_cpp_header_symbols(path: Path) -> set[str]:
+  """String/regex identifier extraction restricted strictly to C++ headers like `params_keys.h`."""
+  if not path.is_file():
+    return set()
+  text = path.read_text(encoding="utf-8", errors="replace")
+  return set(_CPP_IDENT_RE.findall(text))
+
+
+def audit_code_sync(starpilot_root: str | Path, *, graph: Mapping[str, Any] | None = None) -> dict[str, Any]:
   """Verify every graph node symbol, default value, and edge AST reference against StarPilot code."""
+  from types import SimpleNamespace
   root = Path(starpilot_root)
   ast_cache: dict[Path, ast.Module] = {}
   issues: list[dict[str, Any]] = []
   checked_nodes = 0
   checked_edges = 0
 
-  for node in ALL_NODES:
+  nodes_iter = (
+    [SimpleNamespace(**n) if isinstance(n, Mapping) else n for n in graph.get("nodes", [])]
+    if graph is not None
+    else ALL_NODES
+  )
+  edges_iter = (
+    [SimpleNamespace(**e) if isinstance(e, Mapping) else e for e in graph.get("edges", [])]
+    if graph is not None
+    else STRUCTURAL_EDGES
+  )
+
+  for node in nodes_iter:
     if node.kind == "metric" or not node.module_path:
       continue
     fpath = root / node.module_path
+    if fpath.name == "params_keys.h":
+      if not fpath.is_file():
+        issues.append({
+          "check": "code_sync",
+          "severity": "error",
+          "node_id": node.id,
+          "message": f"Referenced source file missing: {node.module_path}",
+        })
+        continue
+      checked_nodes += 1
+      cpp_syms = _collect_cpp_header_symbols(fpath)
+      if node.symbol and node.symbol not in cpp_syms:
+        issues.append({
+          "check": "code_sync",
+          "severity": "error",
+          "node_id": node.id,
+          "message": f"Symbol {node.symbol!r} not found in {node.module_path}",
+        })
+      continue
     tree = _parse_file_ast(fpath, ast_cache)
     if tree is None:
       issues.append({
@@ -164,14 +250,35 @@ def audit_code_sync(starpilot_root: str | Path) -> dict[str, Any]:
           ),
         })
 
-  for edge in STRUCTURAL_EDGES:
+  for edge in edges_iter:
     if not edge.code_ref:
       continue
     if ":" in edge.code_ref:
       rel_path, scope_name = edge.code_ref.split(":", 1)
     else:
       rel_path, scope_name = edge.code_ref, ""
-    tree = _parse_file_ast(root / rel_path, ast_cache)
+    efpath = root / rel_path
+    if efpath.name == "params_keys.h":
+      if not efpath.is_file():
+        issues.append({
+          "check": "code_sync",
+          "severity": "error",
+          "edge": f"{edge.src}->{edge.dst}",
+          "message": f"Edge code_ref file missing: {rel_path}",
+        })
+        continue
+      checked_edges += 1
+      cpp_syms = _collect_cpp_header_symbols(efpath)
+      for sym in edge.ast_symbols:
+        if sym not in cpp_syms:
+          issues.append({
+            "check": "code_sync",
+            "severity": "error",
+            "edge": f"{edge.src}->{edge.dst}",
+            "message": f"Header symbol {sym!r} not referenced in {edge.code_ref}",
+          })
+      continue
+    tree = _parse_file_ast(efpath, ast_cache)
     if tree is None:
       issues.append({
         "check": "code_sync",
@@ -311,24 +418,39 @@ def audit_privacy(payload: Any) -> dict[str, Any]:
   """Recursively scan any JSON-like payload or HTML string for forbidden privacy fields/patterns."""
   issues: list[dict[str, Any]] = []
 
-  def _walk(obj: Any, path: str) -> None:
+  def _walk(obj: Any, path: str, key_name: str = "") -> None:
     if isinstance(obj, Mapping):
       for k, v in obj.items():
         ks = str(k)
         if ks.lower() in FORBIDDEN_PRIVACY_KEYS:
-          issues.append({"check": "privacy", "severity": "error", "path": f"{path}.{ks}",
-                         "message": f"Forbidden privacy key {ks!r}"})
-        _walk(v, f"{path}.{ks}")
+          issues.append({
+            "check": "privacy",
+            "rule": "forbidden_key",
+            "severity": "error",
+            "path": f"{path}.{ks}",
+            "message": f"Forbidden privacy key {ks!r}",
+          })
+        _walk(v, f"{path}.{ks}", ks)
     elif isinstance(obj, (list, tuple)):
       for i, item in enumerate(obj):
-        _walk(item, f"{path}[{i}]")
+        _walk(item, f"{path}[{i}]", key_name)
     elif isinstance(obj, str):
-      if _IPV4_RE.search(obj):
-        issues.append({"check": "privacy", "severity": "error", "path": path,
-                       "message": "Potential IPv4 address string found in output"})
+      if (not _is_version_key(key_name)) and _contains_realistic_ipv4(obj):
+        issues.append({
+          "check": "privacy",
+          "rule": "ipv4_address",
+          "severity": "error",
+          "path": path,
+          "message": "Potential IPv4 address string found in output",
+        })
       if _COORD_RE.search(obj):
-        issues.append({"check": "privacy", "severity": "error", "path": path,
-                       "message": "Potential raw GPS coordinate string found in output"})
+        issues.append({
+          "check": "privacy",
+          "rule": "gps_coordinate",
+          "severity": "error",
+          "path": path,
+          "message": "Potential raw GPS coordinate string found in output",
+        })
 
   _walk(payload, "$")
   return {"passed": len(issues) == 0, "issues": issues}
@@ -353,7 +475,7 @@ def audit_sweep_integrity(sweep_report: Mapping[str, Any]) -> dict[str, Any]:
 
   _check_finite(sweep_report, "$")
 
-  # 2. Check Morris invariant: mu_star >= |mu_signed| - 1e-9, sigma >= 0
+  # 2. Check Morris invariant: mu_star >= |mu_signed| - 2e-6 (6-decimal rounding tolerance), sigma >= 0
   for regime_name, rdata in (sweep_report.get("regimes") or {}).items():
     for mode_name in ("active", "frozen"):
       mdata = (rdata.get("modes") or {}).get(mode_name)
@@ -364,7 +486,7 @@ def audit_sweep_integrity(sweep_report: Mapping[str, Any]) -> dict[str, Any]:
           mu = stats.get("mu_signed")
           ms = stats.get("mu_star")
           sg = stats.get("sigma")
-          if mu is not None and ms is not None and ms + 1e-9 < abs(mu):
+          if mu is not None and ms is not None and ms + 2e-6 < abs(mu):
             issues.append({
               "check": "sweep_integrity",
               "severity": "error",
@@ -396,24 +518,63 @@ def audit_sweep_integrity(sweep_report: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def audit_evidence_boundaries(diff_records: list[Mapping[str, Any]]) -> dict[str, Any]:
-  """Ensure confounded/drifted differential pairs are never labeled `verified` and carry source locks."""
+  """Ensure confounded/drifted/underpowered/decimated differential pairs are never labeled `verified` and carry source locks."""
   issues: list[dict[str, Any]] = []
   for idx, rec in enumerate(diff_records):
+    pair_id = rec.get("pair_id")
     status = str(rec.get("confounder_status", ""))
     conf = str(rec.get("confidence", ""))
-    if status in ("confounded", "plant_drifted") and conf == "verified":
-      issues.append({
-        "check": "evidence_boundary",
-        "severity": "error",
-        "record_index": idx,
-        "message": f"Record {rec.get('pair_id')} has confounder_status={status!r} but confidence='verified'",
-      })
+    summary = rec.get("summary") or {}
+    active_cmp = summary.get("active_comparisons")
+    med_gain = summary.get("median_gain_ratio")
+    arm_exp = rec.get("arm_exposure") or {}
+    confounders_list = rec.get("confounders") or ()
+    real_meta = rec.get("real_meta") or {}
+    qlog_decimated = bool(
+      rec.get("qlog_decimated")
+      or summary.get("qlog_decimated")
+      or (isinstance(real_meta, Mapping) and real_meta.get("qlog_decimated"))
+      or any("qlog_decimated" in str(c) for c in confounders_list)
+      or (isinstance(arm_exp, Mapping) and (
+        arm_exp.get("qlog_decimated")
+        or any(isinstance(v, Mapping) and v.get("qlog_decimated") for v in arm_exp.values())
+      ))
+    )
+    if conf == "verified":
+      if status != "clean_ab":
+        issues.append({
+          "check": "evidence_boundary",
+          "severity": "error",
+          "record_index": idx,
+          "message": f"Record {pair_id} has confounder_status={status!r} (must be 'clean_ab') but confidence='verified'",
+        })
+      if active_cmp is None or int(active_cmp) < 3:
+        issues.append({
+          "check": "evidence_boundary",
+          "severity": "error",
+          "record_index": idx,
+          "message": f"Record {pair_id} has active_comparisons={active_cmp!r} (< 3) but confidence='verified'",
+        })
+      if med_gain is None:
+        issues.append({
+          "check": "evidence_boundary",
+          "severity": "error",
+          "record_index": idx,
+          "message": f"Record {pair_id} has median_gain_ratio=None but confidence='verified'",
+        })
+      if qlog_decimated:
+        issues.append({
+          "check": "evidence_boundary",
+          "severity": "error",
+          "record_index": idx,
+          "message": f"Record {pair_id} has qlog_decimated=True but confidence='verified'",
+        })
     if not rec.get("source_lock"):
       issues.append({
         "check": "evidence_boundary",
         "severity": "error",
         "record_index": idx,
-        "message": f"Record {rec.get('pair_id')} missing source_lock hashes",
+        "message": f"Record {pair_id} missing source_lock hashes",
       })
   return {"passed": len(issues) == 0, "issues": issues}
 

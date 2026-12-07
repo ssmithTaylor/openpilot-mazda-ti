@@ -15,7 +15,7 @@ import glob
 import json
 import math
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 import numpy as np
 
@@ -107,6 +107,50 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
 
 METRIC_BY_ID: dict[str, MetricSpec] = {m.id: m for m in METRIC_SPECS}
 
+METRIC_NOISE_FLOORS: dict[str, float] = {
+  "straight_y_sd_m": 0.015,
+  "straight_y_p95_p05_m": 0.04,
+  "straight_steer_rate_rms": 0.08,
+  "straight_stuck_pct": 1.5,
+  "straight_chatter_rev_s": 0.05,
+  "straight_cmd_hi_hz_rms": 0.5,
+  "breakaway_events": 1.5,
+  "breakaway_abs_tq_med": 0.008,
+  "breakaway_abs_tq_p75": 0.01,
+  "breakaway_abs_eff_med": 4.0,
+  "curve_min_clearance_m": 0.03,
+  "curve_entry_lag_mean": 0.02,
+  "curve_track_rmse": 0.02,
+  "curve_exit_opposing_p_pct": 0.5,
+  "curve_i_peak_abs": 0.02,
+  "active_saturated_pct": 0.5,
+  "rate_limited_pct": 0.5,
+  "breaker_active_pct": 0.3,
+  "online_friction_end": 0.004,
+  "online_friction_delta": 0.004,
+  "online_floor_end": 0.015,
+  "online_alpha_end": 0.01,
+  "lkas_blocked_pct": 0.5,
+  "e2e_open_coast_pct": 0.5,
+  "s1_active_pct": 0.5,
+  "s2_active_pct": 0.5,
+  "slip_inhibit_pct": 0.15,
+  "traction_caution_pct": 0.5,
+  "traction_disengage_pct": 0.2,
+  "slip_whip_active_pct": 0.1,
+  "slip_max_wheel_rate_deg_s": 3.0,
+  "slip_max_yaw_err_ms2": 0.10,
+  "slip_peak_lat_err_m": 0.05,
+}
+
+
+def metric_noise_floor(metric_id: str, base_val: float | None = None) -> float:
+  """Minimum meaningful delta threshold per metric so tiny numerical noise isn't scored as a sign flip."""
+  floor = METRIC_NOISE_FLOORS.get(metric_id, 0.02)
+  if base_val is not None and math.isfinite(base_val):
+    floor = max(floor, 0.03 * abs(float(base_val)))
+  return floor
+
 
 @dataclass
 class TelemetryFrame:
@@ -149,6 +193,10 @@ class TelemetryFrame:
   traction_stage: int = 0
   slip_whip_active: bool = False
   yaw_err: float = 0.0
+  dt_s: float = 0.01
+
+
+TickFrame = TelemetryFrame
 
 
 def _safe_pct(arr: list[float], q: float) -> float | None:
@@ -170,6 +218,9 @@ class DriveMetricsAccumulator:
   def __init__(self, dt_nominal: float = 0.01) -> None:
     self.dt_nominal = float(dt_nominal)
     self.active_ticks = 0
+    self.active_dur_s = 0.0
+    self.active_or_s3_ticks = 0
+    self.open_road_ticks = 0
     self.sat_ticks = 0
     self.rate_limited_ticks = 0
     self.breaker_active_ticks = 0
@@ -187,6 +238,7 @@ class DriveMetricsAccumulator:
 
     # Straight-road accumulators (>= 18 m/s, |angle| < 3.5 deg, not pressed)
     self.straight_ticks = 0
+    self.straight_dur_s = 0.0
     self.straight_stuck_ticks = 0
     self.straight_y: list[float] = []
     self.straight_sr: list[float] = []
@@ -196,7 +248,7 @@ class DriveMetricsAccumulator:
     self._prev_str_dcmd_sign = 0
 
     # Breakaway stiction accumulators
-    self._stuck_ticks = 0
+    self._stuck_dwell_s = 0.0
     self.break_tq: list[float] = []
     self.break_eff: list[float] = []
 
@@ -209,6 +261,7 @@ class DriveMetricsAccumulator:
     self.exit_opposing_p_ticks = 0
     self._last_curve_dir = 0
     self._last_curve_t = -1e9
+    self._exit_timer_s = 0.0
 
     # Autotuner traces
     self.online_fric: list[float] = []
@@ -220,13 +273,31 @@ class DriveMetricsAccumulator:
     self.abs_des_la_active: list[float] = []
     self.lane_widths: list[float] = []
 
+  def reset_temporal_state(self) -> None:
+    """Reset temporal differentiators and dwell/window timers without clearing accumulated stats."""
+    self._prev_str_cmd = None
+    self._prev_str_dcmd_sign = 0
+    self._stuck_dwell_s = 0.0
+    self._last_curve_dir = 0
+    self._last_curve_t = -1e9
+    self._exit_timer_s = 0.0
+
   def add(self, f: TelemetryFrame) -> None:
+    dt = (
+      float(f.dt_s)
+      if (f.dt_s is not None and math.isfinite(f.dt_s) and float(f.dt_s) > 0.0)
+      else self.dt_nominal
+    )
+
     if f.online_friction is not None and math.isfinite(f.online_friction):
       self.online_fric.append(float(f.online_friction))
     if f.online_angle_floor is not None and math.isfinite(f.online_angle_floor):
       self.online_floor.append(float(f.online_angle_floor))
     if f.online_alpha is not None and math.isfinite(f.online_alpha) and f.online_alpha > 0.1:
       self.online_alpha.append(float(f.online_alpha))
+
+    if f.lat_active or f.traction_stage >= 3:
+      self.active_or_s3_ticks += 1
 
     if f.traction_stage >= 3:
       self.traction_disengage_ticks += 1
@@ -236,12 +307,11 @@ class DriveMetricsAccumulator:
         self.max_yaw_err = max(self.max_yaw_err, abs(float(f.yaw_err)))
 
     if not f.lat_active:
-      self._stuck_ticks = 0
-      self._prev_str_cmd = None
-      self._prev_str_dcmd_sign = 0
+      self.reset_temporal_state()
       return
 
     self.active_ticks += 1
+    self.active_dur_s += dt
     if math.isfinite(f.yaw_err):
       self.max_yaw_err = max(self.max_yaw_err, abs(float(f.yaw_err)))
     if f.slip_inhibit:
@@ -274,30 +344,32 @@ class DriveMetricsAccumulator:
         self.s1_active_ticks += 1
       elif f.plan_stage == 2:
         self.s2_active_ticks += 1
-    if (
-      not f.lead_present
-      and f.plan_ceil is None
-      and f.lp_source == "e2e"
-      and f.set_mph > f.cluster_mph + 2.0
-      and -0.25 < f.a_target < 0.0
-    ):
-      self.e2e_open_coast_ticks += 1
+    if not f.lead_present and f.v_ego >= 8.0:
+      self.open_road_ticks += 1
+      if (
+        f.plan_ceil is None
+        and f.lp_source == "e2e"
+        and f.set_mph > f.cluster_mph + 2.0
+        and -0.25 < f.a_target < 0.0
+      ):
+        self.e2e_open_coast_ticks += 1
 
-    # Breakaway detector (mirrors starpilot_drive_check.py)
+    # Breakaway detector (mirrors starpilot_drive_check.py; uses real elapsed dwell time)
     if not f.steering_pressed and f.v_ego >= 15.0 and abs(f.steer_angle_deg) < 6.0:
       if abs(f.steer_rate_deg) < 0.5:
-        self._stuck_ticks += 1
+        self._stuck_dwell_s += dt
       else:
-        if self._stuck_ticks >= 12 and abs(f.steer_rate_deg) >= 1.5:
+        if self._stuck_dwell_s >= (0.12 - 1e-6) and abs(f.steer_rate_deg) >= 1.5:
           self.break_tq.append(abs(float(f.applied_torque)))
           self.break_eff.append(abs(float(f.lkas_effective)))
-        self._stuck_ticks = 0
+        self._stuck_dwell_s = 0.0
     else:
-      self._stuck_ticks = 0
+      self._stuck_dwell_s = 0.0
 
     # Straight-road window (>= 40 mph, |angle| < 3.5 deg, not pressed)
     if not f.steering_pressed and f.v_ego >= 18.0 and abs(f.steer_angle_deg) < 3.5:
       self.straight_ticks += 1
+      self.straight_dur_s += dt
       self.straight_sr.append(float(f.steer_rate_deg))
       if abs(f.steer_rate_deg) < 0.5:
         self.straight_stuck_ticks += 1
@@ -316,7 +388,7 @@ class DriveMetricsAccumulator:
       self._prev_str_cmd = None
       self._prev_str_dcmd_sign = 0
 
-    # Curve tracking & exit unwind window
+    # Curve tracking & exit unwind window (gated on not steering_pressed so driver interventions don't contaminate)
     if not f.steering_pressed and abs(f.des_la) >= 0.6:
       self.curve_track_errs.append(float(f.setpoint_la) - float(f.act_la))
       self.curve_abs_i.append(abs(float(f.pid_i)))
@@ -326,23 +398,43 @@ class DriveMetricsAccumulator:
       if clr is not None and math.isfinite(clr):
         self.curve_clearances.append(float(clr))
 
-    if abs(f.des_la) >= 0.8:
+    if f.steering_pressed:
+      if abs(f.des_la) >= 0.8:
+        self._last_curve_dir = 0
+        self._last_curve_t = -1e9
+        self._exit_timer_s = 0.0
+      elif self._last_curve_dir != 0:
+        self._exit_timer_s += dt
+        if self._exit_timer_s > 2.5 + 1e-6:
+          self._last_curve_dir = 0
+    elif abs(f.des_la) >= 0.8:
       self.curve_entry_lags.append(abs(float(f.des_la) - float(f.setpoint_la)))
       self._last_curve_dir = 1 if f.des_la > 0.0 else -1
       self._last_curve_t = float(f.t_s)
-    elif self._last_curve_dir != 0 and 0.0 <= (float(f.t_s) - self._last_curve_t) <= 2.5:
-      self.exit_window_ticks += 1
-      if (
-        f.des_la * self._last_curve_dir < -0.05
-        and f.setpoint_la * self._last_curve_dir > 0.02
-        and f.pid_p * self._last_curve_dir > 0.05
-      ):
-        self.exit_opposing_p_ticks += 1
+      self._exit_timer_s = 0.0
+    elif self._last_curve_dir != 0:
+      self._exit_timer_s += dt
+      dt_since = (
+        (float(f.t_s) - self._last_curve_t)
+        if (float(f.t_s) > self._last_curve_t)
+        else self._exit_timer_s
+      )
+      if 0.0 <= dt_since <= 2.5 + 1e-6 and self._exit_timer_s <= 2.5 + 1e-6:
+        self.exit_window_ticks += 1
+        if (
+          f.des_la * self._last_curve_dir < -0.05
+          and f.setpoint_la * self._last_curve_dir > 0.02
+          and f.pid_p * self._last_curve_dir > 0.05
+        ):
+          self.exit_opposing_p_ticks += 1
+      else:
+        self._last_curve_dir = 0
 
   def finalize(self) -> dict[str, Any]:
     n_act = max(1, self.active_ticks)
     n_str = max(1, self.straight_ticks)
-    str_dur_s = max(self.straight_ticks * self.dt_nominal, 1e-6)
+    n_open = self.open_road_ticks if self.open_road_ticks > 0 else n_act
+    str_dur_s = max(self.straight_dur_s, 1e-6)
 
     y_arr = np.asarray(self.straight_y, dtype=np.float64) if self.straight_y else np.array([], dtype=np.float64)
     metrics: dict[str, float | None] = {
@@ -372,14 +464,14 @@ class DriveMetricsAccumulator:
       "online_floor_end": round(self.online_floor[-1], 5) if self.online_floor else None,
       "online_alpha_end": round(self.online_alpha[-1], 5) if self.online_alpha else None,
       "lkas_blocked_pct": round(100.0 * self.lkas_blocked_ticks / n_act, 4) if self.active_ticks > 0 else None,
-      "e2e_open_coast_pct": round(100.0 * self.e2e_open_coast_ticks / n_act, 4) if self.active_ticks > 0 else None,
+      "e2e_open_coast_pct": round(100.0 * self.e2e_open_coast_ticks / n_open, 4) if self.active_ticks > 0 else None,
       "s1_active_pct": round(100.0 * self.s1_active_ticks / n_act, 4) if self.active_ticks > 0 else None,
       "s2_active_pct": round(100.0 * self.s2_active_ticks / n_act, 4) if self.active_ticks > 0 else None,
       "slip_inhibit_pct": round(100.0 * self.slip_inhibit_ticks / n_act, 4) if self.active_ticks > 0 else None,
       "traction_caution_pct": round(100.0 * self.traction_caution_ticks / n_act, 4) if self.active_ticks > 0 else None,
       "traction_disengage_pct": (
-        round(100.0 * self.traction_disengage_ticks / max(1, self.active_ticks + self.traction_disengage_ticks), 4)
-        if (self.active_ticks + self.traction_disengage_ticks) > 0 else None
+        round(100.0 * self.traction_disengage_ticks / self.active_or_s3_ticks, 4)
+        if self.active_or_s3_ticks > 0 else None
       ),
       "slip_whip_active_pct": round(100.0 * self.slip_whip_ticks / n_act, 4) if self.active_ticks > 0 else None,
       "slip_max_wheel_rate_deg_s": round(self.slip_max_wheel_rate, 3) if self.active_ticks > 0 else None,
@@ -388,9 +480,11 @@ class DriveMetricsAccumulator:
     }
     exposure = {
       "active_ticks": self.active_ticks,
+      "active_dur_s": round(self.active_dur_s, 3),
       "straight_ticks": self.straight_ticks,
       "curve_ticks": len(self.curve_track_errs),
       "exit_window_ticks": self.exit_window_ticks,
+      "open_road_ticks": self.open_road_ticks,
       "mean_v_ego_ms": round(float(np.mean(self.v_active)), 3) if self.v_active else None,
       "p90_abs_des_la": _safe_pct(self.abs_des_la_active, 90),
       "mean_lane_width_m": round(float(np.mean(self.lane_widths)), 3) if self.lane_widths else None,
@@ -437,6 +531,7 @@ def frame_from_world_tick(tick: Mapping[str, Any]) -> TelemetryFrame:
     traction_stage=int(tick.get("traction_stage", 0)),
     slip_whip_active=bool(tick.get("slip_whip_active", False)),
     yaw_err=float(tick.get("yaw_err", 0.0)),
+    dt_s=float(tick.get("dt_s", 0.01)),
   )
 
 
@@ -449,7 +544,11 @@ def metrics_from_world_ticks(ticks: Iterable[Mapping[str, Any]]) -> dict[str, An
 
 
 def expand_rlog_inputs(patterns: Iterable[str | Path]) -> list[Path]:
-  """Expand files, globs, or directories to numerically sorted unique `rlog.zst` (fallback `qlog.zst`) paths."""
+  """Expand files, globs, or directories to numerically sorted unique `rlog.zst` (fallback `qlog.zst`) paths.
+
+  Supports mixed rlog/qlog drives cleanly: per segment directory, prefers `rlog.zst` over `qlog.zst`
+  without dropping qlog-only segments, and sorts globally by `(route_prefix, numeric_seg_num, path)`.
+  """
   def _seg_sort_key(path: Path) -> tuple[str, int, str]:
     parent_name = path.parent.name
     if "--" in parent_name:
@@ -462,393 +561,587 @@ def expand_rlog_inputs(patterns: Iterable[str | Path]) -> list[Path]:
   for raw in patterns:
     p = Path(raw)
     if p.is_dir():
-      rlogs = sorted(p.rglob("rlog.zst"), key=_seg_sort_key)
-      qlogs = sorted(p.rglob("qlog.zst"), key=_seg_sort_key)
-      out.extend(rlogs if rlogs else qlogs)
+      by_dir: dict[Path, Path] = {}
+      for q in p.rglob("qlog.zst"):
+        by_dir[q.parent] = q
+      for r in p.rglob("rlog.zst"):
+        by_dir[r.parent] = r
+      out.extend(by_dir.values())
     elif p.is_file():
       out.append(p)
     else:
-      out.extend(sorted((Path(m) for m in glob.glob(str(raw))), key=_seg_sort_key))
+      matched = [Path(m) for m in glob.glob(str(raw)) if Path(m).is_file()]
+      by_dir_glob: dict[Path, Path] = {}
+      non_std: list[Path] = []
+      for mp in matched:
+        nm = mp.name.lower()
+        if nm == "qlog.zst":
+          by_dir_glob.setdefault(mp.parent, mp)
+        elif nm == "rlog.zst":
+          by_dir_glob[mp.parent] = mp
+        else:
+          non_std.append(mp)
+      out.extend(by_dir_glob.values())
+      out.extend(non_std)
+
   seen: set[Path] = set()
   uniq: list[Path] = []
   for item in out:
     if item not in seen and item.is_file():
       seen.add(item)
       uniq.append(item)
+  uniq.sort(key=_seg_sort_key)
   return uniq
 
 
-def metrics_from_event_stream(events: Iterable[Any]) -> dict[str, Any]:
+_ALLOW_INIT_PARAMS = frozenset({
+  "SteerKP", "TiSteerMax", "TiSteerDeltaUp", "TiSteerDeltaDown",
+  "TiSteerDeltaUpKnee", "TiSteerDeltaUpHigh", "TiCurveOn",
+  "RedneckCruise", "CurveSpeedController", "SpeedLimitController",
+  "SoftwareCruiseE2E", "AlwaysOnLateral",
+})
+
+
+class EventStreamDecoder:
+  """Unified rlog/qlog cereal event-stream decoder shared by single-drive metrics and A/B splitters."""
+
+  def __init__(
+    self,
+    *,
+    starpilot_root: str | Path | None = None,
+    is_qlog_hint: bool = False,
+  ) -> None:
+    if starpilot_root is not None:
+      bootstrap_starpilot_paths(starpilot_root)
+    self.is_qlog_hint = bool(is_qlog_hint)
+    self.t_guard = None
+    self.vm_guard = None
+    self.can_ws_parser = None
+    self.ws_scale = 1.0 / 3.6
+    self.slip_whip_lo = 15.0
+    try:
+      from opendbc.can import CANParser
+      from opendbc.car.common.conversions import Conversions as CV
+      from opendbc.car.vehicle_model import VehicleModel
+      from openpilot.selfdrive.controls.lib import latcontrol_torque as lac_mod
+      from openpilot.starpilot.mazda_ti.preflight.virtual_cx5 import build_mazda_cx5_ti_cp
+      from openpilot.starpilot.mazda_ti.traction_guard import TractionGuard
+      cp_tg = build_mazda_cx5_ti_cp().as_reader()
+      self.vm_guard = VehicleModel(cp_tg)
+      self.t_guard = TractionGuard()
+      self.ws_scale = float(CV.KPH_TO_MS * cp_tg.wheelSpeedFactor)
+      self.slip_whip_lo = float(getattr(lac_mod, "SLIP_WHIP_RATE_LO", 15.0))
+      self.can_ws_parser = CANParser(
+        "mazda_2017",
+        [("WHEEL_SPEEDS", 50), ("TRACTION", 50), ("ENGINE_DATA", 100)],
+        0,
+      )
+    except Exception:
+      pass
+
+  def iter_frames(
+    self,
+    events: Iterable[Any],
+    *,
+    meta_out: dict[str, Any] | None = None,
+  ) -> Iterator[tuple[int, TelemetryFrame, dict[str, Any]]]:
+    """Decode cereal events and yield `(t_ns, TelemetryFrame, aux)` on every `carState` tick."""
+    git_commit = ""
+    git_branch = ""
+    active_model = ""
+    init_params: dict[str, str] = {}
+    channel_counts: dict[str, int] = {}
+    cs_dts: list[float] = []
+    pending_ab_events: list[tuple[int, dict[str, Any]]] = []
+
+    t0_ns: int | None = None
+    prev_cs_t_ns: int | None = None
+    lat = False
+    req_tq = 0.0
+    app_tq = 0.0
+    has_app_tq = False
+    prev_app_cts: int | None = None
+    req_hist: deque[tuple[int, float]] = deque(maxlen=6)
+    co_rate_limited: bool | None = None
+    ti_max = 600.0
+    ti_delta_up = 10
+    ti_delta_down = 15
+    lkas_blocked = False
+    lkas_eff = 0.0
+    des_curv = 0.0
+    setpoint_la = 0.0
+    act_la = 0.0
+    pid_p = 0.0
+    pid_i = 0.0
+    saturated = False
+    breaker_boost = 0.0
+    online_fric: float | None = None
+    online_floor: float | None = None
+    online_alpha: float | None = None
+    last_y_err: float | None = None
+    last_lane_w: float | None = None
+    last_lead = False
+    last_lp_source = ""
+    last_a_target = 0.0
+    last_plan_stage = 0
+    last_plan_ceil: float | None = None
+    device_started = True
+
+    can_ws = (0.0, 0.0, 0.0, 0.0)
+    can_ws_ts: dict[str, int] = {"FL": 0, "FR": 0, "RL": 0, "RR": 0}
+    can_esp = False
+    can_esp_ts = 0
+    yaw_imu = 0.0
+    imu_ok = False
+    vp_ao = 0.0
+    vp_roll = 0.0
+    vp_ok = False
+
+    try:
+      for ev in events:
+        try:
+          w = ev.which()
+        except Exception:
+          continue
+        channel_counts[w] = channel_counts.get(w, 0) + 1
+
+        t_ns = int(getattr(ev, "logMonoTime", 0) or 0)
+        if t0_ns is None and t_ns > 0:
+          t0_ns = t_ns
+        t_s = ((t_ns - t0_ns) * 1e-9) if (t0_ns is not None and t_ns >= t0_ns) else 0.0
+
+        if w == "initData":
+          if not git_commit:
+            git_commit = str(getattr(ev.initData, "gitCommit", ""))[:10]
+            git_branch = str(getattr(ev.initData, "gitBranch", ""))
+          try:
+            for entry in ev.initData.params.entries:
+              k = str(entry.key)
+              if k in _ALLOW_INIT_PARAMS:
+                val = (
+                  entry.value.decode("utf-8", "replace").strip()
+                  if isinstance(entry.value, (bytes, bytearray))
+                  else str(entry.value).strip()
+                )
+                init_params[k] = val
+                if k == "TiSteerMax":
+                  try:
+                    ti_max = float(val)
+                  except ValueError:
+                    pass
+                elif k == "TiSteerDeltaUp":
+                  try:
+                    ti_delta_up = max(1, int(round(float(val))))
+                  except ValueError:
+                    pass
+                elif k == "TiSteerDeltaDown":
+                  try:
+                    ti_delta_down = max(1, int(round(float(val))))
+                  except ValueError:
+                    pass
+          except Exception:
+            pass
+
+        elif w == "can" and self.can_ws_parser is not None:
+          try:
+            frames = [(m.address, bytes(m.dat), m.src) for m in ev.can if m.src == 0]
+            if frames:
+              self.can_ws_parser.update([(t_ns, frames)])
+              has_ws_frame = any(addr == 0x215 for addr, _, _ in frames)
+              ws_ts_map = self.can_ws_parser.ts_nanos.get("WHEEL_SPEEDS", {})
+              for sig in ("FL", "FR", "RL", "RR"):
+                sig_ts = int(ws_ts_map.get(sig, 0) or 0)
+                if sig_ts > 0:
+                  can_ws_ts[sig] = sig_ts
+                elif has_ws_frame and t_ns > 0:
+                  can_ws_ts[sig] = t_ns
+              ws_d = self.can_ws_parser.vl["WHEEL_SPEEDS"]
+              can_ws = (
+                float(ws_d["FL"]) * self.ws_scale,
+                float(ws_d["FR"]) * self.ws_scale,
+                float(ws_d["RL"]) * self.ws_scale,
+                float(ws_d["RR"]) * self.ws_scale,
+              )
+              spd_kph = float(self.can_ws_parser.vl["ENGINE_DATA"]["SPEED"])
+              tr_ts = int(self.can_ws_parser.ts_nanos["TRACTION"].get("DSC_OFF", 0) or 0)
+              if tr_ts > 0:
+                tr_d = self.can_ws_parser.vl["TRACTION"]
+                can_esp = bool(
+                  spd_kph > 5.0
+                  and (tr_d["TCS_DCS_MALFUNCTION"] != 0 or tr_d["ABS_MALFUNCTION"] != 0)
+                )
+                can_esp_ts = tr_ts
+          except Exception:
+            pass
+
+        elif w == "deviceState":
+          try:
+            device_started = bool(getattr(ev.deviceState, "started", True))
+          except Exception:
+            pass
+
+        elif w == "deviceMotion":
+          try:
+            dm = ev.deviceMotion
+            av = dm.angularVelocityDevice
+            if dm.sensorsOK and av.valid:
+              yaw_imu = float(av.z)
+              imu_ok = True
+            else:
+              imu_ok = False
+          except Exception:
+            pass
+
+        elif w in ("vehicleParameters", "liveParameters"):
+          try:
+            vp_obj = getattr(ev, w)
+            vp_ao = float(getattr(vp_obj, "angleOffsetDeg", 0.0))
+            vp_roll = float(getattr(vp_obj, "roll", 0.0))
+            vp_ok = bool(getattr(vp_obj, "valid", False))
+            if self.vm_guard is not None:
+              sf_v = max(float(getattr(vp_obj, "stiffnessFactor", 1.0) or 1.0), 0.1)
+              sr_v = float(getattr(vp_obj, "steerRatio", 15.5) or 15.5)
+              if sr_v > 5.0:
+                self.vm_guard.update_params(sf_v, sr_v)
+          except Exception:
+            pass
+
+        elif w == "carControl":
+          lat = bool(ev.carControl.latActive)
+          if not lat:
+            prev_app_cts = None
+          req_tq = float(ev.carControl.actuators.torque)
+          req_hist.append((t_ns, req_tq))
+          if not has_app_tq:
+            app_tq = req_tq
+
+        elif w == "carOutput":
+          try:
+            app_tq = float(ev.carOutput.actuatorsOutput.torque)
+            has_app_tq = True
+            scale = max(ti_max, 1.0)
+            app_cts = int(round(app_tq * scale))
+            eligible = [
+              (cc_t, r_val)
+              for cc_t, r_val in req_hist
+              if (t_ns == 0 or cc_t == 0 or (-2_000_000 <= (t_ns - cc_t) <= 25_000_000))
+            ]
+            if eligible:
+              nearest_idx = min(
+                range(len(eligible)),
+                key=lambda idx: abs(t_ns - eligible[idx][0]) if (t_ns > 0 and eligible[idx][0] > 0) else (len(eligible) - 1 - idx),
+              )
+              nearest_req = eligible[nearest_idx][1]
+            else:
+              nearest_idx = -1
+              nearest_req = req_tq
+
+            nearest_cts = int(round(nearest_req * scale))
+            nearest_diff = abs(nearest_cts - app_cts)
+
+            slew_chasing = False
+            if prev_app_cts is not None and lat:
+              app_step = app_cts - prev_app_cts
+              going_up = (prev_app_cts == 0) or (
+                app_cts * prev_app_cts >= 0 and abs(app_cts) >= abs(prev_app_cts)
+              )
+              slew_lim = ti_delta_up if going_up else ti_delta_down
+              if abs(app_step) >= max(slew_lim, 1) and nearest_diff > 1 and ((nearest_cts - app_cts) * app_step > 0):
+                slew_chasing = True
+
+            if slew_chasing:
+              co_rate_limited = True
+            elif nearest_diff <= 1:
+              co_rate_limited = False
+            elif nearest_idx > 0:
+              # Allow single-frame async controlsd->card IPC lag (1 prior request within [-2 ms, +25 ms])
+              prev_req_t, prev_req_val = eligible[nearest_idx - 1]
+              lag_ok = (t_ns == 0 or prev_req_t == 0 or (0 <= (t_ns - prev_req_t) <= 25_000_000))
+              prev_diff = abs(int(round(prev_req_val * scale)) - app_cts)
+              co_rate_limited = not (lag_ok and prev_diff <= 1)
+            else:
+              co_rate_limited = True
+
+            prev_app_cts = app_cts if lat else None
+          except Exception:
+            pass
+
+        elif w == "controlsState":
+          try:
+            cs_st = ev.controlsState
+            dc = float(getattr(cs_st, "desiredCurvature", float("nan")))
+            if math.isfinite(dc):
+              des_curv = dc
+            ls = cs_st.lateralControlState
+            if ls.which() == "torqueState":
+              ts = ls.torqueState
+              saturated = bool(ts.saturated)
+              pid_p = float(ts.p)
+              pid_i = float(ts.i)
+              setpoint_la = float(ts.desiredLateralAccel)
+              act_la = float(ts.actualLateralAccel)
+          except Exception:
+            pass
+
+        elif w == "starpilotCarState":
+          mt = getattr(ev.starpilotCarState, "mazdaTi", None)
+          if mt is not None:
+            lkas_blocked = bool(getattr(mt, "lkasBlocked", False))
+            lkas_eff = float(getattr(mt, "lkasEffective", 0.0) or 0.0)
+
+        elif w == "starpilotLateralState":
+          mp = getattr(ev.starpilotLateralState, "mazdaPlant", None)
+          if mp is not None and int(getattr(mp, "version", 0) or 0) > 0:
+            oa = float(getattr(mp, "onlineAlpha", 0.0) or 0.0)
+            if math.isfinite(oa) and oa > 0.1:
+              online_alpha = oa
+            bb = float(getattr(mp, "breakerBoost", 0.0) or 0.0)
+            if math.isfinite(bb):
+              breaker_boost = bb
+            tm = float(getattr(mp, "tiMax", 0.0) or 0.0)
+            if math.isfinite(tm) and tm >= 100.0:
+              ti_max = tm
+
+        elif w == "modelV2":
+          m = ev.modelV2
+          try:
+            probs = m.laneLineProbs
+            if len(probs) >= 3 and float(probs[1]) > 0.5 and float(probs[2]) > 0.5:
+              ly = float(m.laneLines[1].y[0])
+              ry = float(m.laneLines[2].y[0])
+              if math.isfinite(ly) and math.isfinite(ry) and (ry - ly) > 1.8:
+                # In openpilot device frame, laneLines[1..2].y is RIGHT-positive.
+                # Center of lane is (ly + ry) / 2; car drift RIGHT of lane center is -(ly + ry) / 2.
+                last_y_err = -0.5 * (ly + ry)
+                last_lane_w = ry - ly
+              else:
+                last_y_err = None
+                last_lane_w = None
+            else:
+              last_y_err = None
+              last_lane_w = None
+          except Exception:
+            last_y_err = None
+            last_lane_w = None
+
+        elif w == "radarState":
+          try:
+            last_lead = bool(ev.radarState.leadOne.status)
+          except Exception:
+            last_lead = False
+
+        elif w == "longitudinalPlan":
+          try:
+            last_lp_source = str(ev.longitudinalPlan.longitudinalPlanSource)
+            last_a_target = float(ev.longitudinalPlan.aTarget)
+          except Exception:
+            pass
+
+        elif w == "logMessage":
+          raw_msg = str(getattr(ev, "logMessage", ""))
+          if any(tok in raw_msg for tok in ("ti_ab", "ti_curve_plan", "mazda_ti_online", "onlineFriction")):
+            try:
+              obj = json.loads(raw_msg)
+              ctx = obj.get("msg") if isinstance(obj.get("msg"), dict) else obj
+              if isinstance(ctx, dict):
+                ev_name = ctx.get("event")
+                if ev_name == "ti_ab":
+                  pending_ab_events.append((t_ns, ctx))
+                elif ev_name == "ti_curve_plan":
+                  if not active_model and ctx.get("mdl"):
+                    active_model = str(ctx.get("mdl") or "")
+                  if ctx.get("kind") == "decision":
+                    last_plan_ceil = float(ctx["ceil"]) if ctx.get("ceil") is not None else None
+                    last_plan_stage = int(ctx.get("stage", 0) or 0)
+                if "onlineFriction" in ctx:
+                  online_fric = float(ctx["onlineFriction"])
+                if "onlineAngleFloor" in ctx:
+                  online_floor = float(ctx["onlineAngleFloor"])
+                if "onlineAlpha" in ctx:
+                  online_alpha = float(ctx["onlineAlpha"])
+            except Exception:
+              pass
+
+        elif w == "carState":
+          if prev_cs_t_ns is not None and t_ns > 0 and prev_cs_t_ns > 0 and t_ns > prev_cs_t_ns:
+            raw_dt_s = (t_ns - prev_cs_t_ns) * 1e-9
+            cs_dts.append(raw_dt_s)
+            dt_s = min(0.25, max(0.005, raw_dt_s))
+          else:
+            dt_s = 0.01
+          if t_ns > 0:
+            prev_cs_t_ns = t_ns
+
+          cs = ev.carState
+          v = float(cs.vEgo)
+          sd = float(cs.steeringAngleDeg)
+          sr = float(cs.steeringRateDeg)
+          sp = bool(cs.steeringPressed)
+          cluster_ms = 0.0
+          set_ms = 0.0
+          try:
+            if cs.cruiseState.enabled:
+              cluster_ms = float(cs.cruiseState.speedCluster or cs.cruiseState.speed)
+              set_ms = float(cs.vCruise) / 3.6 if float(cs.vCruise) > 0.5 else cluster_ms
+          except Exception:
+            pass
+          des_la = des_curv * (v ** 2)
+          clr = (
+            (0.5 * last_lane_w - abs(last_y_err) - CAR_HALF_WIDTH_M)
+            if (last_y_err is not None and last_lane_w is not None)
+            else None
+          )
+          slip_inh = False
+          tr_stage = 0
+          slip_whip = False
+          yaw_err_val = 0.0
+          can_ws_fresh = False
+          if self.t_guard is not None and self.vm_guard is not None:
+            ws_obj = getattr(cs, "wheelSpeeds", None)
+            if ws_obj is not None and float(getattr(ws_obj, "fl", 0.0)) > 1.0:
+              w_fl, w_fr, w_rl, w_rr = float(ws_obj.fl), float(ws_obj.fr), float(ws_obj.rl), float(ws_obj.rr)
+            else:
+              # Require all 4 CAN wheel speeds updated within 0.25 s of carState (no indefinite stale reuse)
+              can_ws_fresh = (
+                all(can_ws_ts[s] > 0 for s in ("FL", "FR", "RL", "RR"))
+                and (
+                  t_ns == 0
+                  or all(-50_000_000 <= (t_ns - can_ws_ts[s]) <= 250_000_000 for s in ("FL", "FR", "RL", "RR"))
+                )
+              )
+              if can_ws_fresh:
+                w_fl, w_fr, w_rl, w_rr = can_ws
+              else:
+                w_fl = w_fr = w_rl = w_rr = 0.0
+            can_esp_fresh = (
+              can_esp
+              and can_esp_ts > 0
+              and (t_ns == 0 or (-50_000_000 <= (t_ns - can_esp_ts) <= 250_000_000))
+            )
+            esp_now = bool(getattr(cs, "espActive", False) or can_esp_fresh)
+            brk_now = bool(getattr(cs, "brakePressed", False))
+            if w_fl > 1.0 or imu_ok or esp_now:
+              curv_cur = -float(self.vm_guard.calc_curvature(math.radians(sd - vp_ao), max(v, 0.1), vp_roll))
+              trig_s3 = bool(self.t_guard.update(
+                active=lat,
+                esp_active=esp_now,
+                v_ego=v,
+                brake_pressed=brk_now,
+                steer_rate_deg=sr,
+                fl=w_fl,
+                fr=w_fr,
+                rl=w_rl,
+                rr=w_rr,
+                current_curvature=curv_cur,
+                yaw_imu=yaw_imu,
+                imu_ok=imu_ok,
+                params_valid=vp_ok,
+                cluster_mph=cluster_ms / MPH if cluster_ms > 1.0 else (v / MPH),
+              ))
+              slip_inh = bool(self.t_guard.early_slip)
+              tr_stage = 3 if trig_s3 else (2 if self.t_guard.caution_active else (1 if slip_inh else 0))
+              yaw_err_val = float(self.t_guard.yaw_err)
+              slip_whip = bool(lat and slip_inh and abs(sr) > self.slip_whip_lo and (req_tq * sr > 0.0))
+
+          frame = TelemetryFrame(
+            t_s=t_s,
+            v_ego=v,
+            lat_active=lat,
+            steering_pressed=sp,
+            steer_angle_deg=sd,
+            steer_rate_deg=sr,
+            req_torque=req_tq,
+            applied_torque=app_tq if has_app_tq else req_tq,
+            rate_limited_override=co_rate_limited if has_app_tq else None,
+            ti_max=ti_max,
+            lkas_blocked=lkas_blocked,
+            lkas_effective=lkas_eff,
+            des_la=des_la,
+            setpoint_la=setpoint_la,
+            act_la=act_la,
+            y_err=last_y_err,
+            lane_width_m=last_lane_w,
+            clearance_m=clr,
+            pid_p=pid_p,
+            pid_i=pid_i,
+            saturated=saturated,
+            breaker_boost=breaker_boost,
+            online_friction=online_fric,
+            online_angle_floor=online_floor,
+            online_alpha=online_alpha,
+            plan_stage=last_plan_stage,
+            plan_ceil=last_plan_ceil,
+            v_ego_mph=v / MPH,
+            cluster_mph=cluster_ms / MPH,
+            set_mph=set_ms / MPH,
+            lead_present=last_lead,
+            lp_source=last_lp_source,
+            a_target=last_a_target,
+            slip_inhibit=slip_inh,
+            traction_stage=tr_stage,
+            slip_whip_active=slip_whip,
+            yaw_err=yaw_err_val,
+            dt_s=dt_s,
+          )
+          ab_batch = pending_ab_events
+          pending_ab_events = []
+          aux: dict[str, Any] = {
+            "ti_ab_events": ab_batch,
+            "device_started": device_started,
+            "can_ws_fresh": can_ws_fresh,
+          }
+          yield (t_ns, frame, aux)
+    finally:
+      if meta_out is not None:
+        med_dt = float(np.median(cs_dts)) if cs_dts else None
+        meta_out.update({
+          "git_commit": git_commit,
+          "git_branch": git_branch,
+          "driving_model": active_model or "(not logged)",
+          "params": init_params,
+          "channel_counts": dict(channel_counts),
+          "qlog_decimated": bool(self.is_qlog_hint or (med_dt is not None and med_dt > 0.03)),
+          "median_carstate_dt_s": round(med_dt, 5) if med_dt is not None else None,
+          "trailing_ti_ab_events": list(pending_ab_events),
+        })
+
+
+def iter_decoded_rlog_frames(
+  events: Iterable[Any],
+  *,
+  starpilot_root: str | Path | None = None,
+  is_qlog_hint: bool = False,
+  meta_out: dict[str, Any] | None = None,
+) -> Iterator[tuple[int, TelemetryFrame, dict[str, Any]]]:
+  """Reusable generator yielding `(t_ns, TelemetryFrame, aux)` for every `carState` tick in an event stream."""
+  decoder = EventStreamDecoder(starpilot_root=starpilot_root, is_qlog_hint=is_qlog_hint)
+  yield from decoder.iter_frames(events, meta_out=meta_out)
+
+
+def metrics_from_event_stream(
+  events: Iterable[Any],
+  *,
+  starpilot_root: str | Path | None = None,
+  is_qlog_hint: bool = False,
+) -> dict[str, Any]:
   """Compute canonical metrics from an iterable of capnp `log.Event` (or duck-typed mock) objects.
 
   Separated from file I/O so unit tests can verify exact numerical equivalence between simulator
   streams and rlog event streams without requiring binary fixtures.
   """
   acc = DriveMetricsAccumulator(dt_nominal=0.01)
-  git_commit = ""
-  git_branch = ""
-  active_model = ""
-  init_params: dict[str, str] = {}
-
-  t0_ns: int | None = None
-  lat = False
-  req_tq = 0.0
-  app_tq = 0.0
-  has_app_tq = False
-  req_hist: deque[tuple[int, float]] = deque(maxlen=4)
-  co_rate_limited: bool | None = None
-  ti_max = 600.0
-  lkas_blocked = False
-  lkas_eff = 0.0
-  des_curv = 0.0
-  setpoint_la = 0.0
-  act_la = 0.0
-  pid_p = 0.0
-  pid_i = 0.0
-  saturated = False
-  breaker_boost = 0.0
-  online_fric: float | None = None
-  online_floor: float | None = None
-  online_alpha: float | None = None
-  last_y_err: float | None = None
-  last_lane_w: float | None = None
-  last_lead = False
-  last_lp_source = ""
-  last_a_target = 0.0
-  last_plan_stage = 0
-  last_plan_ceil: float | None = None
-
-  # Optional StarPilot TractionGuard + CAN WHEEL_SPEEDS fallback (pre-c4461b50 rlogs like 00000026)
-  t_guard = None
-  vm_guard = None
-  can_ws_parser = None
-  ws_scale = (1.0 / 3.6)
-  slip_whip_lo = 15.0
-  try:
-    from opendbc.can import CANParser
-    from opendbc.car.common.conversions import Conversions as CV
-    from opendbc.car.vehicle_model import VehicleModel
-    from openpilot.selfdrive.controls.lib import latcontrol_torque as lac_mod
-    from openpilot.starpilot.mazda_ti.preflight.virtual_cx5 import build_mazda_cx5_ti_cp
-    from openpilot.starpilot.mazda_ti.traction_guard import TractionGuard
-    cp_tg = build_mazda_cx5_ti_cp().as_reader()
-    vm_guard = VehicleModel(cp_tg)
-    t_guard = TractionGuard()
-    ws_scale = float(CV.KPH_TO_MS * cp_tg.wheelSpeedFactor)
-    slip_whip_lo = float(getattr(lac_mod, "SLIP_WHIP_RATE_LO", 15.0))
-    can_ws_parser = CANParser("mazda_2017", [("WHEEL_SPEEDS", 50), ("TRACTION", 50), ("ENGINE_DATA", 100)], 0)
-  except Exception:
-    pass
-
-  can_ws = (0.0, 0.0, 0.0, 0.0)
-  can_esp = False
-  yaw_imu = 0.0
-  imu_ok = False
-  vp_ao = 0.0
-  vp_roll = 0.0
-  vp_ok = False
-
-  allow_params = {
-    "SteerKP", "TiSteerMax", "TiSteerDeltaUp", "TiSteerDeltaDown",
-    "TiSteerDeltaUpKnee", "TiSteerDeltaUpHigh", "TiCurveOn",
-    "RedneckCruise", "CurveSpeedController", "SpeedLimitController",
-    "SoftwareCruiseE2E", "AlwaysOnLateral",
-  }
-
-  for ev in events:
-    try:
-      w = ev.which()
-    except Exception:
-      continue
-
-    t_ns = int(getattr(ev, "logMonoTime", 0) or 0)
-    if t0_ns is None and t_ns > 0:
-      t0_ns = t_ns
-    t_s = ((t_ns - t0_ns) * 1e-9) if (t0_ns is not None and t_ns >= t0_ns) else 0.0
-
-    if w == "initData":
-      if not git_commit:
-        git_commit = str(getattr(ev.initData, "gitCommit", ""))[:10]
-        git_branch = str(getattr(ev.initData, "gitBranch", ""))
-      try:
-        for entry in ev.initData.params.entries:
-          k = str(entry.key)
-          if k in allow_params:
-            val = entry.value.decode("utf-8", "replace").strip() if isinstance(entry.value, (bytes, bytearray)) else str(entry.value).strip()
-            init_params[k] = val
-            if k == "TiSteerMax":
-              try:
-                ti_max = float(val)
-              except ValueError:
-                pass
-      except Exception:
-        pass
-
-    elif w == "can" and can_ws_parser is not None:
-      try:
-        frames = [(m.address, bytes(m.dat), m.src) for m in ev.can if m.src == 0]
-        if frames:
-          can_ws_parser.update([(t_ns, frames)])
-          ws_d = can_ws_parser.vl["WHEEL_SPEEDS"]
-          can_ws = (
-            float(ws_d["FL"]) * ws_scale,
-            float(ws_d["FR"]) * ws_scale,
-            float(ws_d["RL"]) * ws_scale,
-            float(ws_d["RR"]) * ws_scale,
-          )
-          spd_kph = float(can_ws_parser.vl["ENGINE_DATA"]["SPEED"])
-          if can_ws_parser.ts_nanos["TRACTION"]["DSC_OFF"] > 0:
-            tr_d = can_ws_parser.vl["TRACTION"]
-            can_esp = bool(spd_kph > 5.0 and (tr_d["TCS_DCS_MALFUNCTION"] != 0 or tr_d["ABS_MALFUNCTION"] != 0))
-      except Exception:
-        pass
-
-    elif w == "deviceMotion":
-      try:
-        dm = ev.deviceMotion
-        av = dm.angularVelocityDevice
-        if dm.sensorsOK and av.valid:
-          yaw_imu = float(av.z)
-          imu_ok = True
-        else:
-          imu_ok = False
-      except Exception:
-        pass
-
-    elif w in ("vehicleParameters", "liveParameters"):
-      try:
-        vp_obj = getattr(ev, w)
-        vp_ao = float(getattr(vp_obj, "angleOffsetDeg", 0.0))
-        vp_roll = float(getattr(vp_obj, "roll", 0.0))
-        vp_ok = bool(getattr(vp_obj, "valid", False))
-        if vm_guard is not None:
-          sf_v = max(float(getattr(vp_obj, "stiffnessFactor", 1.0) or 1.0), 0.1)
-          sr_v = float(getattr(vp_obj, "steerRatio", 15.5) or 15.5)
-          if sr_v > 5.0:
-            vm_guard.update_params(sf_v, sr_v)
-      except Exception:
-        pass
-
-    elif w == "carControl":
-      lat = bool(ev.carControl.latActive)
-      req_tq = float(ev.carControl.actuators.torque)
-      req_hist.append((t_ns, req_tq))
-      if not has_app_tq:
-        app_tq = req_tq
-
-    elif w == "carOutput":
-      try:
-        app_tq = float(ev.carOutput.actuatorsOutput.torque)
-        has_app_tq = True
-        # Align async controlsd -> card IPC lag (0..2 ticks, <=30 ms) so 1-frame phase offset
-        # is never miscounted as TI rate limiting.
-        app_cts = int(round(app_tq * max(ti_max, 1.0)))
-        diffs = [
-          abs(int(round(r_val * max(ti_max, 1.0))) - app_cts)
-          for cc_t, r_val in req_hist
-          if (t_ns == 0 or cc_t == 0 or (-2_000_000 <= (t_ns - cc_t) <= 30_000_000))
-        ]
-        if diffs:
-          co_rate_limited = min(diffs) > 1
-        else:
-          co_rate_limited = abs(int(round(req_tq * max(ti_max, 1.0))) - app_cts) > 1
-      except Exception:
-        pass
-
-    elif w == "controlsState":
-      try:
-        cs_st = ev.controlsState
-        dc = float(getattr(cs_st, "desiredCurvature", float("nan")))
-        if math.isfinite(dc):
-          des_curv = dc
-        ls = cs_st.lateralControlState
-        if ls.which() == "torqueState":
-          ts = ls.torqueState
-          saturated = bool(ts.saturated)
-          pid_p = float(ts.p)
-          pid_i = float(ts.i)
-          setpoint_la = float(ts.desiredLateralAccel)
-          act_la = float(ts.actualLateralAccel)
-      except Exception:
-        pass
-
-    elif w == "starpilotCarState":
-      mt = getattr(ev.starpilotCarState, "mazdaTi", None)
-      if mt is not None:
-        lkas_blocked = bool(getattr(mt, "lkasBlocked", False))
-        lkas_eff = float(getattr(mt, "lkasEffective", 0.0) or 0.0)
-
-    elif w == "starpilotLateralState":
-      mp = getattr(ev.starpilotLateralState, "mazdaPlant", None)
-      if mp is not None and int(getattr(mp, "version", 0) or 0) > 0:
-        oa = float(getattr(mp, "onlineAlpha", 0.0) or 0.0)
-        if math.isfinite(oa) and oa > 0.1:
-          online_alpha = oa
-        bb = float(getattr(mp, "breakerBoost", 0.0) or 0.0)
-        if math.isfinite(bb):
-          breaker_boost = bb
-        tm = float(getattr(mp, "tiMax", 0.0) or 0.0)
-        if math.isfinite(tm) and tm >= 100.0:
-          ti_max = tm
-
-    elif w == "modelV2":
-      m = ev.modelV2
-      try:
-        probs = m.laneLineProbs
-        if len(probs) >= 3 and float(probs[1]) > 0.5 and float(probs[2]) > 0.5:
-          ly = float(m.laneLines[1].y[0])
-          ry = float(m.laneLines[2].y[0])
-          if math.isfinite(ly) and math.isfinite(ry) and (ry - ly) > 1.8:
-            # In openpilot device frame, laneLines[1..2].y is RIGHT-positive.
-            # Center of lane is (ly + ry) / 2; car drift RIGHT of lane center is -(ly + ry) / 2.
-            last_y_err = -0.5 * (ly + ry)
-            last_lane_w = ry - ly
-          else:
-            last_y_err = None
-            last_lane_w = None
-        else:
-          last_y_err = None
-          last_lane_w = None
-      except Exception:
-        last_y_err = None
-        last_lane_w = None
-
-    elif w == "radarState":
-      try:
-        last_lead = bool(ev.radarState.leadOne.status)
-      except Exception:
-        last_lead = False
-
-    elif w == "longitudinalPlan":
-      try:
-        last_lp_source = str(ev.longitudinalPlan.longitudinalPlanSource)
-        last_a_target = float(ev.longitudinalPlan.aTarget)
-      except Exception:
-        pass
-
-    elif w == "logMessage":
-      raw_msg = str(getattr(ev, "logMessage", ""))
-      if "ti_curve_plan" in raw_msg or "mazda_ti_online" in raw_msg or "onlineFriction" in raw_msg:
-        try:
-          obj = json.loads(raw_msg)
-          ctx = obj.get("msg") if isinstance(obj.get("msg"), dict) else obj
-          if isinstance(ctx, dict):
-            if ctx.get("event") == "ti_curve_plan":
-              if not active_model and ctx.get("mdl"):
-                active_model = str(ctx.get("mdl") or "")
-              if ctx.get("kind") == "decision":
-                last_plan_ceil = float(ctx["ceil"]) if ctx.get("ceil") is not None else None
-                last_plan_stage = int(ctx.get("stage", 0) or 0)
-            if "onlineFriction" in ctx:
-              online_fric = float(ctx["onlineFriction"])
-            if "onlineAngleFloor" in ctx:
-              online_floor = float(ctx["onlineAngleFloor"])
-            if "onlineAlpha" in ctx:
-              online_alpha = float(ctx["onlineAlpha"])
-        except Exception:
-          pass
-
-    elif w == "carState":
-      cs = ev.carState
-      v = float(cs.vEgo)
-      sd = float(cs.steeringAngleDeg)
-      sr = float(cs.steeringRateDeg)
-      sp = bool(cs.steeringPressed)
-      cluster_ms = 0.0
-      set_ms = 0.0
-      try:
-        if cs.cruiseState.enabled:
-          cluster_ms = float(cs.cruiseState.speedCluster or cs.cruiseState.speed)
-          set_ms = float(cs.vCruise) / 3.6 if float(cs.vCruise) > 0.5 else cluster_ms
-      except Exception:
-        pass
-      des_la = des_curv * (v ** 2)
-      clr = (
-        (0.5 * last_lane_w - abs(last_y_err) - CAR_HALF_WIDTH_M)
-        if (last_y_err is not None and last_lane_w is not None)
-        else None
-      )
-      slip_inh = False
-      tr_stage = 0
-      slip_whip = False
-      yaw_err_val = 0.0
-      if t_guard is not None and vm_guard is not None:
-        ws_obj = getattr(cs, "wheelSpeeds", None)
-        if ws_obj is not None and float(getattr(ws_obj, "fl", 0.0)) > 1.0:
-          w_fl, w_fr, w_rl, w_rr = float(ws_obj.fl), float(ws_obj.fr), float(ws_obj.rl), float(ws_obj.rr)
-        else:
-          w_fl, w_fr, w_rl, w_rr = can_ws
-        esp_now = bool(getattr(cs, "espActive", False) or can_esp)
-        brk_now = bool(getattr(cs, "brakePressed", False))
-        if w_fl > 1.0 or imu_ok or esp_now:
-          curv_cur = -float(vm_guard.calc_curvature(math.radians(sd - vp_ao), max(v, 0.1), vp_roll))
-          trig_s3 = bool(t_guard.update(
-            active=lat,
-            esp_active=esp_now,
-            v_ego=v,
-            brake_pressed=brk_now,
-            steer_rate_deg=sr,
-            fl=w_fl,
-            fr=w_fr,
-            rl=w_rl,
-            rr=w_rr,
-            current_curvature=curv_cur,
-            yaw_imu=yaw_imu,
-            imu_ok=imu_ok,
-            params_valid=vp_ok,
-            cluster_mph=cluster_ms / MPH if cluster_ms > 1.0 else (v / MPH),
-          ))
-          slip_inh = bool(t_guard.early_slip)
-          tr_stage = 3 if trig_s3 else (2 if t_guard.caution_active else (1 if slip_inh else 0))
-          yaw_err_val = float(t_guard.yaw_err)
-          slip_whip = bool(lat and slip_inh and abs(sr) > slip_whip_lo and (req_tq * sr > 0.0))
-      acc.add(TelemetryFrame(
-        t_s=t_s,
-        v_ego=v,
-        lat_active=lat,
-        steering_pressed=sp,
-        steer_angle_deg=sd,
-        steer_rate_deg=sr,
-        req_torque=req_tq,
-        applied_torque=app_tq if has_app_tq else req_tq,
-        rate_limited_override=co_rate_limited if has_app_tq else None,
-        ti_max=ti_max,
-        lkas_blocked=lkas_blocked,
-        lkas_effective=lkas_eff,
-        des_la=des_la,
-        setpoint_la=setpoint_la,
-        act_la=act_la,
-        y_err=last_y_err,
-        lane_width_m=last_lane_w,
-        clearance_m=clr,
-        pid_p=pid_p,
-        pid_i=pid_i,
-        saturated=saturated,
-        breaker_boost=breaker_boost,
-        online_friction=online_fric,
-        online_angle_floor=online_floor,
-        online_alpha=online_alpha,
-        plan_stage=last_plan_stage,
-        plan_ceil=last_plan_ceil,
-        v_ego_mph=v / MPH,
-        cluster_mph=cluster_ms / MPH,
-        set_mph=set_ms / MPH,
-        lead_present=last_lead,
-        lp_source=last_lp_source,
-        a_target=last_a_target,
-        slip_inhibit=slip_inh,
-        traction_stage=tr_stage,
-        slip_whip_active=slip_whip,
-        yaw_err=yaw_err_val,
-      ))
+  meta: dict[str, Any] = {}
+  for _t_ns, frame, _aux in iter_decoded_rlog_frames(
+    events,
+    starpilot_root=starpilot_root,
+    is_qlog_hint=is_qlog_hint,
+    meta_out=meta,
+  ):
+    acc.add(frame)
 
   out = acc.finalize()
-  out["meta"] = {
-    "git_commit": git_commit,
-    "git_branch": git_branch,
-    "driving_model": active_model or "(not logged)",
-    "params": init_params,
-  }
+  meta.pop("trailing_ti_ab_events", None)
+  out["meta"] = meta
   return out
 
 
@@ -859,6 +1152,7 @@ def metrics_from_rlogs(rlog_paths: Iterable[str | Path], starpilot_root: str | P
   from openpilot.cereal import log
 
   paths = expand_rlog_inputs(rlog_paths)
+  is_qlog_hint = any("qlog" in p.name.lower() for p in paths)
   dctx = zstd.ZstdDecompressor()
 
   def _iter_events():
@@ -868,6 +1162,6 @@ def metrics_from_rlogs(rlog_paths: Iterable[str | Path], starpilot_root: str | P
       for ev in log.Event.read_multiple_bytes(raw):
         yield ev
 
-  res = metrics_from_event_stream(_iter_events())
+  res = metrics_from_event_stream(_iter_events(), starpilot_root=starpilot_root, is_qlog_hint=is_qlog_hint)
   res["meta"]["segment_count"] = len(paths)
   return res

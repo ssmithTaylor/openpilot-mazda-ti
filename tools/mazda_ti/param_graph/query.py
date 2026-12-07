@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 import difflib
+import inspect
 import json
 import math
 from pathlib import Path
+import subprocess
 from typing import Any, Mapping, Sequence
 
 from .common_metrics import METRIC_BY_ID
@@ -21,6 +23,112 @@ DEFAULT_BUNDLE_CANDIDATES: tuple[Path, ...] = (
   Path("C:/Temp/param_graph/bundle.json"),
   Path("/out/bundle.json"),
 )
+DEFAULT_STARPILOT_CANDIDATES: tuple[Path, ...] = (
+  Path("/starpilot"),
+  Path("F:/repos/starpilot"),
+)
+
+
+def _detect_live_starpilot_commit(starpilot_root: str | Path | None = None) -> str | None:
+  """Best-effort short git SHA of the live StarPilot checkout without mutating sys.path."""
+  candidates: list[Path] = []
+  if starpilot_root is not None:
+    candidates.append(Path(starpilot_root))
+  candidates.extend(DEFAULT_STARPILOT_CANDIDATES)
+  for root in candidates:
+    if not (root / "openpilot").is_dir():
+      continue
+    try:
+      cp = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=2,
+        check=False,
+      )
+      sha = (cp.stdout or "").strip()
+      if cp.returncode == 0 and sha:
+        return sha
+    except Exception:
+      continue
+  return None
+
+
+def _check_bundle_staleness(
+  bundle: Mapping[str, Any] | None,
+  *,
+  starpilot_root: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+  """Compare bundle provenance StarPilot commit against live checkout; return `(warning, live_commit)`."""
+  if not bundle:
+    return None, None
+  prov = bundle.get("provenance")
+  if not isinstance(prov, Mapping):
+    return None, None
+  prov_commit = str(prov.get("starpilot_commit") or "").strip()
+  if not prov_commit:
+    return None, None
+  live_commit = _detect_live_starpilot_commit(starpilot_root)
+  if not live_commit:
+    return None, None
+  p_low = prov_commit.lower()
+  l_low = live_commit.lower()
+  if not (l_low.startswith(p_low) or p_low.startswith(l_low)):
+    return (
+      f"Stale bundle: generated against StarPilot commit `{prov_commit}`, "
+      f"but live StarPilot HEAD is `{live_commit}`. Regenerate via `cli.py sweep`.",
+      live_commit,
+    )
+  return None, live_commit
+
+
+def _assess_pushback(
+  frozen_mu: float,
+  active_mu: float,
+  baseline: float | None,
+  *,
+  metric_id: str = "",
+  active_n: int = 4,
+  frozen_n: int = 4,
+  pushback_ratio_thresh: float = 0.45,
+) -> dict[str, Any]:
+  """Assess autotuner pushback using `.sensitivity_sweep.compute_pushback_assessment` when available."""
+  try:
+    from .sensitivity_sweep import compute_pushback_assessment
+    res = compute_pushback_assessment(
+      active_mu=active_mu,
+      frozen_mu=frozen_mu,
+      baseline=baseline,
+      metric_id=metric_id,
+      active_n=active_n,
+      frozen_n=frozen_n,
+      pushback_ratio_thresh=pushback_ratio_thresh,
+    )
+    if isinstance(res, Mapping):
+      is_pb = bool(res.get("flagged", res.get("is_pushback", False)))
+      att = res.get("attenuation")
+      rev = bool(res.get("sign_reversed", res.get("reversed_sign", False)))
+      return {
+        "is_pushback": is_pb,
+        "reversed_sign": rev,
+        "attenuation": round(float(att), 3) if att is not None else None,
+        "reason": res.get("reason"),
+      }
+  except Exception:
+    pass
+
+  scale = max(abs(float(baseline or 0.0)), 0.05)
+  if abs(frozen_mu) / scale < 0.08:
+    return {"is_pushback": False, "reversed_sign": False, "attenuation": None, "reason": "below_noise_floor"}
+  reversed_sign = (frozen_mu * active_mu) < 0.0 and (abs(active_mu) / scale) >= 0.03
+  attenuation = 1.0 - (abs(active_mu) / max(abs(frozen_mu), 1e-9))
+  is_pb = bool(reversed_sign or attenuation >= pushback_ratio_thresh)
+  return {
+    "is_pushback": is_pb,
+    "reversed_sign": reversed_sign,
+    "attenuation": round(attenuation, 3),
+    "reason": None,
+  }
 
 
 def resolve_bundle_path(bundle_path: str | Path | None = None) -> Path | None:
@@ -149,10 +257,15 @@ def summarize_graph_and_bundle(
     for d in ((bundle or {}).get("differential_validations") or [])
   ]
 
+  stale_warning, live_commit = _check_bundle_staleness(bundle)
+
   return {
     "evidence_scope": "structural_ast_verified_plus_closed_loop_sim_bundle" if bundle else "structural_graph_only",
     "bundle_loaded": bundle is not None,
     "bundle_path": str(bundle_path) if bundle_path else None,
+    "provenance": (bundle or {}).get("provenance"),
+    "live_starpilot_commit": live_commit,
+    "stale_bundle_warning": stale_warning,
     "node_count": len(nodes),
     "edge_count": len(edges),
     "nodes_by_kind": dict(sorted(by_kind.items())),
@@ -308,7 +421,18 @@ def explain_node(
     return sorted(found)
 
   regimes = _sweep_regimes(bundle)
-  reg_ids = [r for r in [_pick_regime(regimes, regime)] if r] if regime else list(regimes.keys())
+  if regime is not None:
+    picked_regime = _pick_regime(regimes, regime)
+    if picked_regime is None:
+      return {
+        "error": "unknown_regime",
+        "node": nid,
+        "query": regime,
+        "available_regimes": list(regimes.keys()),
+      }
+    reg_ids = [picked_regime]
+  else:
+    reg_ids = list(regimes.keys())
 
   sensitivities_by_regime: dict[str, Any] = {}
   if node["kind"] in ("knob_param", "knob_const", "plant_state"):
@@ -324,19 +448,23 @@ def explain_node(
         scale = max(abs(float(base_a.get(mid) or 0.0)), 0.05)
         mu_a = float(sa.get("mu_signed", 0.0)) if sa else None
         ms_a = float(sa.get("mu_star", 0.0)) if sa else 0.0
-        sg_a = float(sa.get("sigma", 0.0)) if sa else 0.0
+        raw_sg_a = sa.get("sigma") if sa else None
+        sg_a = float(raw_sg_a) if raw_sg_a is not None else None
+        n_a = int(sa.get("n", 0)) if sa else 0
+        n_f = int(sf.get("n", 0)) if sf else 0
         mu_f = float(sf.get("mu_signed", 0.0)) if sf else None
         pushback = None
-        if mu_a is not None and mu_f is not None and abs(mu_f) / scale >= 0.08:
-          att = 1.0 - (abs(mu_a) / max(abs(mu_f), 1e-9))
-          if (mu_a * mu_f < 0.0 and abs(mu_a) / scale >= 0.03) or att >= 0.45:
-            pushback = round(att, 3)
+        if mu_a is not None and mu_f is not None:
+          pb = _assess_pushback(mu_f, mu_a, base_a.get(mid), metric_id=mid, active_n=n_a, frozen_n=n_f)
+          if pb["is_pushback"]:
+            pushback = pb["attenuation"]
         rows.append({
           "metric": mid,
           "baseline": base_a.get(mid),
           "active_mu_signed": round(mu_a, 5) if mu_a is not None else None,
           "active_mu_star": round(ms_a, 5),
-          "active_sigma": round(sg_a, 5),
+          "active_sigma": round(sg_a, 5) if sg_a is not None else None,
+          "n": n_a,
           "frozen_mu_signed": round(mu_f, 5) if mu_f is not None else None,
           "norm_importance": round(ms_a / scale, 4),
           "autotuner_pushback_attenuation": pushback,
@@ -411,8 +539,27 @@ def rank_drivers(
     return {"error": "unknown_regime", "query": regime, "available_regimes": list(regimes.keys())}
 
   modes = (regimes[rid].get("modes") or {})
-  mdata = modes.get(mode) or modes.get("active") or modes.get("frozen") or {}
-  other_mode = "frozen" if mode == "active" else "active"
+  actual_mode = mode
+  mode_fallback = False
+  warnings: list[str] = []
+  if mode in modes and modes[mode]:
+    mdata = modes[mode]
+  else:
+    available_modes = [m for m in ("active", "frozen") if m in modes and modes[m]]
+    if not available_modes:
+      return {
+        "error": "no_mode_data",
+        "regime": rid,
+        "requested_mode": mode,
+        "available_modes": sorted(modes.keys()),
+      }
+    actual_mode = available_modes[0]
+    mdata = modes[actual_mode]
+    mode_fallback = True
+    warnings.append(
+      f"Requested mode {mode!r} is not available in regime {rid!r}; returning {actual_mode!r} mode data instead."
+    )
+  other_mode = "frozen" if actual_mode == "active" else "active"
   odata = modes.get(other_mode) or {}
   base = (mdata.get("baseline") or {}).get(mid)
   scale = max(abs(float(base or 0.0)), 0.05)
@@ -424,19 +571,22 @@ def rank_drivers(
       continue
     mu = float(st.get("mu_signed", 0.0))
     ms = float(st.get("mu_star", 0.0))
-    sg = float(st.get("sigma", 0.0))
+    raw_sg = st.get("sigma")
+    sg = float(raw_sg) if raw_sg is not None else None
+    n_samples = int(st.get("n", 0))
     if ms <= 1e-7:
       continue
     o_st = ((odata.get("morris") or {}).get(kid) or {}).get(mid)
     o_mu = float(o_st["mu_signed"]) if o_st else None
-    nonlin_ratio = (sg / ms) if ms > 1e-9 else 0.0
+    nonlin_ratio = (sg / ms) if (sg is not None and ms > 1e-9) else 0.0
     drivers.append({
       "knob_id": kid,
       "mu_signed": round(mu, 5),
       "mu_star": round(ms, 5),
-      "sigma": round(sg, 5),
+      "sigma": round(sg, 5) if sg is not None else None,
+      "n": n_samples,
       "norm_importance": round(ms / scale, 4),
-      "nonlinearity_flag": bool(nonlin_ratio > 0.85 and int(st.get("n", 0)) >= 2),
+      "nonlinearity_flag": bool(sg is not None and nonlin_ratio > 0.85 and n_samples >= 4),
       f"{other_mode}_mu_signed": round(o_mu, 5) if o_mu is not None else None,
     })
 
@@ -453,7 +603,10 @@ def rank_drivers(
     },
     "regime": rid,
     "regime_label": regimes[rid].get("label", rid),
-    "mode": mode,
+    "mode": actual_mode,
+    "requested_mode": mode,
+    "mode_fallback": mode_fallback,
+    "warnings": warnings,
     "baseline": base,
     "drivers": drivers[:top_k],
   }
@@ -479,7 +632,26 @@ def query_interactions(
   rows: list[dict[str, Any]] = []
 
   knob_low = knob.lower() if knob else None
-  metric_res = _resolve_metric_id(metric)[0] if metric else None
+  metric_res = None
+  warnings: list[str] = []
+  if metric:
+    metric_res, m_sugg = _resolve_metric_id(metric)
+    if metric_res is None:
+      known = sorted(METRIC_BY_ID.keys())
+      warn_msg = f"Unknown metric {metric!r}."
+      if m_sugg:
+        warn_msg += f" Close matches: {', '.join(m_sugg)}."
+      warn_msg += f" Known metrics: {', '.join(known)}."
+      warnings.append(warn_msg)
+      return {
+        "evidence_scope": "closed_loop_sim_virtual_cx5",
+        "count": 0,
+        "interactions": [],
+        "warnings": warnings,
+        "unknown_metric": metric,
+        "suggestions": m_sugg,
+        "known_metrics": known,
+      }
   reg_low = regime.lower() if regime else None
 
   for inter in raw:
@@ -530,6 +702,7 @@ def query_interactions(
     "evidence_scope": "closed_loop_sim_virtual_cx5",
     "count": len(rows[:top_k]),
     "interactions": rows[:top_k],
+    "warnings": warnings,
   }
 
 
@@ -561,23 +734,52 @@ def predict_change(
   if lo is None or hi is None or float(hi) <= float(lo):
     return {"error": "not_sweepable", "knob_id": nid, "kind": node.get("kind")}
 
-  v0 = float(from_value) if from_value is not None else float(default_v if default_v is not None else 0.5 * (float(lo) + float(hi)))
-  v1 = float(to_value)
-  span = float(hi) - float(lo)
-  du = (v1 - v0) / span
-
-  warnings: list[str] = []
-  if v1 < float(lo) - 1e-9 or v1 > float(hi) + 1e-9:
-    warnings.append(f"Target value {v1} is outside swept range [{lo}, {hi}] — extrapolation risk.")
-
   regimes = _sweep_regimes(bundle)
   rid = _pick_regime(regimes, regime)
   if not regimes or rid is None:
     return {"error": "no_sweep_bundle_or_regime", "knob_id": nid, "available_regimes": list(regimes.keys())}
 
-  modes = regimes[rid].get("modes") or {}
-  mdata = modes.get(mode) or modes.get("active") or {}
-  odata = modes.get("frozen" if mode == "active" else "active") or {}
+  reg_data = regimes[rid]
+  baseline_inputs = reg_data.get("baseline_inputs") or {}
+  if from_value is not None:
+    v0 = float(from_value)
+  elif nid in baseline_inputs and baseline_inputs[nid] is not None:
+    v0 = float(baseline_inputs[nid])
+  elif nid in reg_data and isinstance(reg_data[nid], (int, float)) and not isinstance(reg_data[nid], bool):
+    v0 = float(reg_data[nid])
+  elif default_v is not None:
+    v0 = float(default_v)
+  else:
+    v0 = 0.5 * (float(lo) + float(hi))
+
+  v1 = float(to_value)
+  span = float(hi) - float(lo)
+  du = (v1 - v0) / span
+
+  warnings: list[str] = []
+  if nid == "TiSteerMax" and v1 > 600.0:
+    warnings.append(
+      f"TiSteerMax={v1} exceeds the 600-count hardware TI ceiling; on-car commands clip at 600 counts so values above 600 have no physical effect."
+    )
+  if v1 < float(lo) - 1e-9 or v1 > float(hi) + 1e-9:
+    warnings.append(f"Target value {v1} is outside swept range [{lo}, {hi}] — extrapolation risk.")
+
+  modes = reg_data.get("modes") or {}
+  actual_mode = mode
+  mode_fallback = False
+  if mode in modes and modes[mode]:
+    mdata = modes[mode]
+  else:
+    available_modes = [m for m in ("active", "frozen") if m in modes and modes[m]]
+    if not available_modes:
+      return {"error": "no_mode_data", "knob_id": nid, "regime": rid, "requested_mode": mode}
+    actual_mode = available_modes[0]
+    mdata = modes[actual_mode]
+    mode_fallback = True
+    warnings.append(
+      f"Requested mode {mode!r} is not available in regime {rid!r}; using {actual_mode!r} mode data instead."
+    )
+  odata = modes.get("frozen" if actual_mode == "active" else "active") or {}
   km = (mdata.get("morris") or {}).get(nid)
   if not km:
     return {
@@ -587,18 +789,33 @@ def predict_change(
       "hint": "Wet/traction knobs are only swept in wet regimes (e.g. `wet_hydroplane_48`); curve knobs require `curve_enabled=True`.",
     }
 
+  # Collect specific (knob, metric) pairs backed by verified on-road differential A/B evidence
+  diffs = ((bundle or {}).get("differential_validations") or [])
+  verified_metrics_for_knob: set[str] = set()
+  for d in diffs:
+    if d.get("confidence") != "verified":
+      continue
+    if nid not in (d.get("changed_knobs") or {}):
+      continue
+    for m_id, mv in (d.get("per_metric") or {}).items():
+      if isinstance(mv, Mapping) and mv.get("localization") == "aligned":
+        verified_metrics_for_knob.add(str(m_id))
+
   base_metrics = mdata.get("baseline") or {}
   preds: list[dict[str, Any]] = []
   for mid, st in km.items():
     mu = float(st.get("mu_signed", 0.0))
     ms = float(st.get("mu_star", 0.0))
-    sg = float(st.get("sigma", 0.0))
+    raw_sg = st.get("sigma")
+    sg = float(raw_sg) if raw_sg is not None else 0.0
+    n_samples = int(st.get("n", 0))
     base_val = base_metrics.get(mid)
     scale = max(abs(float(base_val or 0.0)), 0.05)
     est_delta = mu * du
     if abs(est_delta) / scale < 0.02 and ms / scale < 0.05:
       continue
     spec = METRIC_BY_ID.get(mid)
+    unit_str = spec.unit if spec else ""
     pref = spec.preference if spec else "diagnostic"
     direction_assessment = "neutral"
     if pref == "lower_is_better" and abs(est_delta) > 1e-6:
@@ -608,27 +825,38 @@ def predict_change(
 
     o_st = ((odata.get("morris") or {}).get(nid) or {}).get(mid)
     pushback_note = None
-    if mode == "active" and o_st:
+    if actual_mode == "active" and o_st:
       f_mu = float(o_st.get("mu_signed", 0.0))
-      if abs(f_mu) / scale >= 0.08:
-        att = 1.0 - (abs(mu) / max(abs(f_mu), 1e-9))
-        if (f_mu * mu < 0.0 and abs(mu) / scale >= 0.03) or att >= 0.45:
-          pushback_note = f"autotuner_pushback(frozen_delta={f_mu * du:+.4f}, attenuation={att:.0%})"
+      f_n = int(o_st.get("n", 0))
+      pb = _assess_pushback(f_mu, mu, base_val, metric_id=mid, active_n=n_samples, frozen_n=f_n)
+      if pb["is_pushback"]:
+        att = pb["attenuation"] if pb["attenuation"] is not None else 0.0
+        pushback_note = f"autotuner_pushback(frozen_delta={f_mu * du:+.4f}, attenuation={att:.0%})"
+
+    est_new = None
+    if base_val is not None:
+      raw_new = float(base_val) + est_delta
+      if ("%" in unit_str) or mid.endswith("_pct"):
+        raw_new = max(0.0, min(100.0, raw_new))
+      est_new = round(raw_new, 5)
 
     preds.append({
       "metric": mid,
-      "unit": spec.unit if spec else "",
+      "unit": unit_str,
       "baseline": base_val,
       "estimated_delta": round(est_delta, 5),
-      "estimated_new": round(float(base_val) + est_delta, 5) if base_val is not None else None,
+      "estimated_new": est_new,
       "assessment": direction_assessment,
+      "n": n_samples,
       "nonlinear_or_coupled": bool(ms > 1e-9 and (sg / ms) > 0.85),
       "pushback": pushback_note,
       "rel_impact": round(abs(est_delta) / scale, 4),
+      "real_world_ab_verified": mid in verified_metrics_for_knob,
     })
 
   preds.sort(key=lambda p: -p["rel_impact"])
-  if any(p["nonlinear_or_coupled"] for p in preds[:top_k]):
+  top_preds = preds[:top_k]
+  if any(p["nonlinear_or_coupled"] for p in top_preds):
     warnings.append("High Morris sigma/mu* on top affected metrics — check 2D interactions before assuming linear scaling.")
 
   coupled_2d = query_interactions(bundle=bundle, knob=nid, regime=rid, min_s_int=0.12, top_k=5).get("interactions", [])
@@ -636,14 +864,15 @@ def predict_change(
   if partners:
     warnings.append(f"Strong 2D coupling in {rid} with: {', '.join(partners)}. Inspect paired grid before tuning in isolation.")
 
-  # Check if this knob has verified real-world differential validation
-  diffs = ((bundle or {}).get("differential_validations") or [])
-  real_verified = any(
-    d.get("confidence") == "verified" and nid in (d.get("changed_knobs") or {})
-    for d in diffs
-  )
-  if not real_verified:
+  verified_top_metrics = [p["metric"] for p in top_preds if p["real_world_ab_verified"]]
+  real_verified = bool(verified_top_metrics)
+  if not verified_metrics_for_knob:
     warnings.append(f"No `verified` on-road A/B validation for {nid} in bundle yet — treat as closed-loop sim prediction only.")
+  elif not all(p["real_world_ab_verified"] for p in top_preds):
+    warnings.append(
+      f"Verified on-road A/B evidence for {nid} covers only {sorted(verified_metrics_for_knob)}; "
+      "unverified metrics remain closed-loop sim estimates only."
+    )
 
   return {
     "evidence_scope": "closed_loop_sim_linear_morris_approximation",
@@ -653,10 +882,13 @@ def predict_change(
     "sweep_bounds": [lo, hi],
     "normalized_step_du": round(du, 4),
     "regime": rid,
-    "mode": mode,
+    "mode": actual_mode,
+    "requested_mode": mode,
+    "mode_fallback": mode_fallback,
     "real_world_ab_verified": real_verified,
+    "verified_metrics": sorted(verified_metrics_for_knob),
     "warnings": warnings,
-    "predicted_effects": preds[:top_k],
+    "predicted_effects": top_preds,
     "coupled_2d_surfaces": coupled_2d,
   }
 
@@ -683,6 +915,14 @@ def summarize_sim_real_trust(bundle: Mapping[str, Any] | None = None) -> dict[st
     twins_out.append({
       "label": tw.get("label"),
       "status": par.get("status"),
+      "twin_invalid": bool(tw.get("twin_invalid") or par.get("twin_invalid") or par.get("status") == "twin_invalid"),
+      "invalid_reasons": list(par.get("invalid_reasons") or tw.get("invalid_reasons") or []),
+      "clip_pinned_fields": list(
+        tw.get("clip_pinned_fields")
+        or (tw.get("fitted_plant") or {}).get("clip_pinned_fields")
+        or (tw.get("plant_fit_diagnostics") or {}).get("clip_pinned_fields")
+        or []
+      ),
       "good_or_moderate_pct": par.get("good_or_moderate_pct"),
       "good_metrics": good_m,
       "moderate_metrics": mod_m,
@@ -701,7 +941,11 @@ def summarize_sim_real_trust(bundle: Mapping[str, Any] | None = None) -> dict[st
     }
     for d in (bundle.get("differential_validations") or [])
   ]
+  stale_warning, live_commit = _check_bundle_staleness(bundle)
   return {
+    "provenance": bundle.get("provenance"),
+    "live_starpilot_commit": live_commit,
+    "stale_bundle_warning": stale_warning,
     "baseline_twins": twins_out,
     "differential_validations": diffs_out,
     "guidance": (
@@ -722,12 +966,26 @@ def format_query_markdown(kind: str, payload: Mapping[str, Any]) -> str:
   if not priv["passed"]:
     raise ValueError(f"Privacy audit blocked query output: {priv['issues']}")
 
+  def _finalize(md_text: str) -> str:
+    priv_md = audit_privacy(md_text)
+    if not priv_md["passed"]:
+      raise ValueError(f"Privacy audit blocked rendered Markdown output: {priv_md['issues']}")
+    return md_text
+
   if "error" in payload:
-    return f"**Query error (`{payload['error']}`):**\n```json\n{json.dumps(payload, indent=2)}\n```"
+    return _finalize(f"**Query error (`{payload['error']}`):**\n```json\n{json.dumps(payload, indent=2)}\n```")
 
   lines: list[str] = []
   if kind == "summary":
     lines.append(f"## Parameter Graph Summary ({payload['node_count']} nodes, {payload['edge_count']} edges)")
+    if payload.get("stale_bundle_warning"):
+      lines.append(f"- **Warning:** {payload['stale_bundle_warning']}")
+    prov = payload.get("provenance")
+    if isinstance(prov, Mapping):
+      lines.append(
+        f"- **Provenance:** StarPilot `{prov.get('starpilot_commit') or 'unknown'}` "
+        f"| Generated `{prov.get('generated_at_utc') or 'unknown'}`"
+      )
     aud = payload.get("audit")
     if aud:
       lines.append(f"- **Self-Audit:** `passed={aud['passed']}` (`issues={aud['issue_count']}`)")
@@ -744,7 +1002,7 @@ def format_query_markdown(kind: str, payload: Mapping[str, Any]) -> str:
         f"`{t['label']}`={t['good_or_moderate_pct']}% ({t['good']}g/{t['moderate']}m/{t['divergent']}d)"
         for t in payload["baseline_twins"]
       ))
-    return "\n".join(lines)
+    return _finalize("\n".join(lines))
 
   if kind == "explain":
     n = payload["node"]
@@ -767,21 +1025,23 @@ def format_query_markdown(kind: str, payload: Mapping[str, Any]) -> str:
       for rid, rows in payload["morris_sensitivities"].items():
         lines.append(f"**Regime `{rid}`:**")
         if n["kind"] == "metric":
-          lines.append("| Knob | Active `mu` | `mu*` | `sigma` | Frozen `mu` | Nonlin |")
-          lines.append("| --- | ---: | ---: | ---: | ---: | --- |")
+          lines.append("| Knob | Active `mu` | `mu*` | `sigma` | `n` | Frozen `mu` | Nonlin |")
+          lines.append("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
           for r in rows:
-            lines.append(f"| `{r['knob_id']}` | {r['mu_signed']:+.4f} | {r['mu_star']:.4f} | {r['sigma']:.4f} | {r.get('frozen_mu_signed')} | {r['nonlinearity_flag']} |")
+            sg_str = f"{r['sigma']:.4f}" if isinstance(r.get("sigma"), (int, float)) else "-"
+            lines.append(f"| `{r['knob_id']}` | {r['mu_signed']:+.4f} | {r['mu_star']:.4f} | {sg_str} | {r.get('n', '-')} | {r.get('frozen_mu_signed')} | {r['nonlinearity_flag']} |")
         else:
-          lines.append("| Metric | Base | Active `mu` | Frozen `mu` | `sigma` | Pushback |")
-          lines.append("| --- | ---: | ---: | ---: | ---: | --- |")
+          lines.append("| Metric | Base | Active `mu` | Frozen `mu` | `sigma` | `n` | Pushback |")
+          lines.append("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
           for r in rows:
             pb = f"{r['autotuner_pushback_attenuation']:.0%}" if r["autotuner_pushback_attenuation"] is not None else "-"
-            lines.append(f"| `{r['metric']}` | {r['baseline']} | {r['active_mu_signed']} | {r['frozen_mu_signed']} | {r['active_sigma']:.4f} | {pb} |")
+            sg_str = f"{r['active_sigma']:.4f}" if isinstance(r.get("active_sigma"), (int, float)) else "-"
+            lines.append(f"| `{r['metric']}` | {r['baseline']} | {r['active_mu_signed']} | {r['frozen_mu_signed']} | {sg_str} | {r.get('n', '-')} | {pb} |")
     if payload["key_2d_interactions"]:
       lines.append("\n### Coupled 2D Interaction Surfaces (`s_int >= 0.05`)")
       for c in payload["key_2d_interactions"]:
         lines.append(f"- `{c['knob_a']} × {c['knob_b']}` on `{c['metric']}` (`{c['regime']}`): `s1_a={c['s1_a']}`, `s1_b={c['s1_b']}`, **`s_int={c['s_int']}`**, `span={c['span']}`")
-    return "\n".join(lines)
+    return _finalize("\n".join(lines))
 
   if kind == "paths":
     lines.append(f"## Causal Paths: `{payload['src']}` → `{payload['dst']}` ({payload['path_count']} found)")
@@ -791,28 +1051,31 @@ def format_query_markdown(kind: str, payload: Mapping[str, Any]) -> str:
       for e in p["edges"]:
         lines.append(f"   - `{e['src']} → {e['dst']}` [{e['kind']}, `{e['sign']:+d}`]: {e['mechanism']}")
     lines.append(f"\n> {payload['note']}")
-    return "\n".join(lines)
+    return _finalize("\n".join(lines))
 
   if kind == "rank":
     m = payload["metric"]
     lines.append(f"## Top Drivers of `{m['id']}` ({m['label']}, `{m['unit']}`, `{m['preference']}`) in `{payload['regime']}` (`{payload['mode']}`)")
-    lines.append(f"- Baseline: `{payload['baseline']}` (evidence: `{payload['evidence_scope']}`)\n")
-    lines.append("| Knob / Plant State | `mu_signed` | `mu*` | `sigma` | Norm Impact | Nonlin | Other Mode `mu` |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | --- | ---: |")
+    lines.append(f"- Baseline: `{payload['baseline']}` (evidence: `{payload['evidence_scope']}`)")
+    for w in (payload.get("warnings") or []):
+      lines.append(f"- **Warning:** {w}")
+    lines.append("\n| Knob / Plant State | `mu_signed` | `mu*` | `sigma` | `n` | Norm Impact | Nonlin | Other Mode `mu` |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |")
     other_k = "frozen_mu_signed" if payload["mode"] == "active" else "active_mu_signed"
     for d in payload["drivers"]:
-      lines.append(f"| `{d['knob_id']}` | {d['mu_signed']:+.4f} | {d['mu_star']:.4f} | {d['sigma']:.4f} | {d['norm_importance']:.3f} | {d['nonlinearity_flag']} | {d.get(other_k)} |")
-    return "\n".join(lines)
+      sg_str = f"{d['sigma']:.4f}" if isinstance(d.get("sigma"), (int, float)) else "-"
+      lines.append(f"| `{d['knob_id']}` | {d['mu_signed']:+.4f} | {d['mu_star']:.4f} | {sg_str} | {d.get('n', '-')} | {d['norm_importance']:.3f} | {d['nonlinearity_flag']} | {d.get(other_k)} |")
+    return _finalize("\n".join(lines))
 
   if kind == "what-if":
     lines.append(f"## What-If Estimate: `{payload['knob_id']}` `{payload['from_value']} → {payload['to_value']}` in `{payload['regime']}` (`{payload['mode']}`)")
     lines.append(f"- Evidence: `{payload['evidence_scope']}` | On-road A/B verified: `{payload['real_world_ab_verified']}`")
     for w in payload["warnings"]:
       lines.append(f"- **Warning:** {w}")
-    lines.append("\n| Metric | Baseline | Est. Delta | Est. New | Direction | Coupled? | Pushback |")
-    lines.append("| --- | ---: | ---: | ---: | --- | --- | --- |")
+    lines.append("\n| Metric | Baseline | Est. Delta | Est. New | Direction | `n` | Coupled? | A/B Verified | Pushback |")
+    lines.append("| --- | ---: | ---: | ---: | --- | ---: | --- | --- | --- |")
     for p in payload["predicted_effects"]:
-      lines.append(f"| `{p['metric']}` | {p['baseline']} | {p['estimated_delta']:+.4f} | {p['estimated_new']} | {p['assessment']} | {p['nonlinear_or_coupled']} | {p['pushback'] or '-'} |")
+      lines.append(f"| `{p['metric']}` | {p['baseline']} | {p['estimated_delta']:+.4f} | {p['estimated_new']} | {p['assessment']} | {p.get('n', '-')} | {p['nonlinear_or_coupled']} | {p.get('real_world_ab_verified', False)} | {p['pushback'] or '-'} |")
     if payload.get("coupled_2d_surfaces"):
       lines.append("\n### Coupled 2D Grid Corners (Check Before Linear Extrapolation)")
       for c in payload["coupled_2d_surfaces"][:5]:
@@ -820,22 +1083,35 @@ def format_query_markdown(kind: str, payload: Mapping[str, Any]) -> str:
           f"- `{c['knob_a']} × {c['knob_b']}` on `{c['metric']}` (`s_int={c['s_int']}`, `span={c['span']}`): "
           f"min=`{c['min_corner']}`, max=`{c['max_corner']}`"
         )
-    return "\n".join(lines)
+    return _finalize("\n".join(lines))
 
   if kind == "interactions":
     lines.append(f"## 2D Parameter Interactions ({payload['count']} shown)")
+    for w in (payload.get("warnings") or []):
+      lines.append(f"- **Warning:** {w}")
     lines.append("| Regime | Pair | Metric | `S1_a` | `S1_b` | `S_int` | Span | Min Corner | Max Corner |")
     lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
     for c in payload["interactions"]:
       lines.append(
         f"| `{c['regime']}` | `{c['knob_a']} × {c['knob_b']}` | `{c['metric']}` | {c['s1_a']} | {c['s1_b']} | **{c['s_int']}** | {c['span']} | `{c['min_corner']}` | `{c['max_corner']}` |"
       )
-    return "\n".join(lines)
+    return _finalize("\n".join(lines))
 
   if kind == "sim-real":
     lines.append("## Sim-to-Real Validation Trust Summary")
+    if payload.get("stale_bundle_warning"):
+      lines.append(f"- **Warning:** {payload['stale_bundle_warning']}")
+    prov = payload.get("provenance")
+    if isinstance(prov, Mapping):
+      lines.append(
+        f"- **Provenance:** StarPilot `{prov.get('starpilot_commit') or 'unknown'}` "
+        f"| Generated `{prov.get('generated_at_utc') or 'unknown'}`"
+      )
     for tw in payload["baseline_twins"]:
-      lines.append(f"\n### Twin `{tw['label']}` — `{tw['good_or_moderate_pct']}%` good/moderate (`status={tw['status']}`)")
+      inv_note = " **[TWIN INVALID]**" if tw.get("twin_invalid") else ""
+      lines.append(f"\n### Twin `{tw['label']}`{inv_note} — `{tw['good_or_moderate_pct']}%` good/moderate (`status={tw['status']}`)")
+      if tw.get("clip_pinned_fields"):
+        lines.append("- **Clip-Pinned Plant Fit Fields:** " + ", ".join(f"`{f}`" for f in tw["clip_pinned_fields"]))
       lines.append(f"- Good ({len(tw['good_metrics'])}): " + ", ".join(f"`{m}`" for m in tw["good_metrics"]))
       lines.append(f"- Moderate ({len(tw['moderate_metrics'])}): " + ", ".join(f"`{m}`" for m in tw["moderate_metrics"]))
       if tw["divergent_metrics"]:
@@ -847,6 +1123,6 @@ def format_query_markdown(kind: str, payload: Mapping[str, Any]) -> str:
     else:
       lines.append("\n- *No differential A/B validations in this bundle yet — run `cli.py validate-ab` after an on-car `ti_ab` drive.*")
     lines.append(f"\n> {payload['guidance']}")
-    return "\n".join(lines)
+    return _finalize("\n".join(lines))
 
-  return json.dumps(payload, indent=2)
+  return _finalize(json.dumps(payload, indent=2))

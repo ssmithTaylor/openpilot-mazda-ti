@@ -5,6 +5,7 @@ Runs privacy self-audit before writing so no forbidden fields can ever leak into
 """
 from __future__ import annotations
 
+import html
 import json
 from pathlib import Path
 from typing import Any, Mapping
@@ -18,6 +19,7 @@ def render_workbench_html(bundle: Mapping[str, Any], *, title: str = "Mazda CX-5
   if not priv["passed"]:
     raise ValueError(f"Privacy audit failed before rendering HTML: {priv['issues']}")
 
+  safe_title = html.escape(str(title), quote=True)
   safe_json = json.dumps(bundle, separators=(",", ":")).replace("</", "<\\/")
 
   return f"""<!DOCTYPE html>
@@ -25,7 +27,7 @@ def render_workbench_html(bundle: Mapping[str, Any], *, title: str = "Mazda CX-5
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{title}</title>
+<title>{safe_title}</title>
 <style>
   :root {{
     --bg: #0f141b;
@@ -125,7 +127,7 @@ def render_workbench_html(bundle: Mapping[str, Any], *, title: str = "Mazda CX-5
 </head>
 <body>
 <header>
-  <h1>{title}</h1>
+  <h1>{safe_title}</h1>
   <div class="badges" id="header-badges"></div>
 </header>
 <nav class="tabs">
@@ -181,6 +183,16 @@ def render_workbench_html(bundle: Mapping[str, Any], *, title: str = "Mazda CX-5
 <script>
 const BUNDLE = {safe_json};
 
+function esc(v) {{
+  if (v === null || v === undefined) return '';
+  return String(v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}}
+
 // Tab switching
 document.querySelectorAll('nav.tabs button').forEach(btn => {{
   btn.addEventListener('click', () => {{
@@ -196,7 +208,8 @@ const SWEEP = BUNDLE.sweep || {{}};
 const REGIMES = SWEEP.regimes || {{}};
 const ANOMALIES = SWEEP.anomalies || [];
 const INTERACTIONS = SWEEP.interactions || [];
-const AUDIT = BUNDLE.audit || {{}};
+const AUDIT = BUNDLE.audit || null;
+const PROVENANCE = BUNDLE.provenance || null;
 const TWINS = BUNDLE.baseline_twins || [];
 const DIFFS = BUNDLE.differential_validations || [];
 
@@ -205,13 +218,26 @@ const nodeById = Object.fromEntries(GRAPH.nodes.map(n => [n.id, n]));
 // Header badges
 (() => {{
   const el = document.getElementById('header-badges');
-  const auditOk = AUDIT.passed !== false;
+  const hasAudit = Boolean(AUDIT && typeof AUDIT.passed === 'boolean');
+  const auditPassed = hasAudit && AUDIT.passed === true;
+  const auditCls = !hasAudit ? 'warn' : (auditPassed ? 'ok' : 'fail');
+  const auditTxt = !hasAudit ? 'UNKNOWN' : (auditPassed ? 'PASS' : ('FAIL (' + esc(AUDIT.issue_count || 0) + ')'));
   const hiAnom = ANOMALIES.filter(a => a.severity === 'high').length;
+  let provBadges = '';
+  if (PROVENANCE) {{
+    if (PROVENANCE.starpilot_commit) {{
+      provBadges += `<span class="badge">StarPilot: ${{esc(PROVENANCE.starpilot_commit)}}</span>`;
+    }}
+    if (PROVENANCE.generated_at_utc) {{
+      provBadges += `<span class="badge">Generated: ${{esc(PROVENANCE.generated_at_utc)}}</span>`;
+    }}
+  }}
   el.innerHTML = `
-    <span class="badge ${{auditOk ? 'ok' : 'fail'}}">Graph Self-Audit: ${{auditOk ? 'PASS' : 'FAIL (' + (AUDIT.issue_count || 0) + ')'}}</span>
+    <span class="badge ${{auditCls}}">Graph Self-Audit: ${{auditTxt}}</span>
     <span class="badge ${{hiAnom ? 'warn' : 'ok'}}">High Anomalies: ${{hiAnom}}</span>
     <span class="badge">Nodes: ${{GRAPH.nodes.length}} | Edges: ${{GRAPH.edges.length}}</span>
     <span class="badge">Regimes: ${{Object.keys(REGIMES).length}} | Twins: ${{TWINS.length}} | Diffs: ${{DIFFS.length}}</span>
+    ${{provBadges}}
   `;
 }})();
 
@@ -342,10 +368,13 @@ function renderDAG() {{
     }}
     const op = matchSearch ? 1.0 : 0.2;
     const w = 190, h = 23;
-    html += `<g class="node" data-id="${{n.id}}" style="cursor:pointer" opacity="${{op}}">
+    const labelText = esc(String(n.label || '').slice(0, 26));
+    const tooltipText = esc(String(n.label || n.id || '') + (n.description ? ' — ' + n.description : ''));
+    html += `<g class="node" data-id="${{esc(n.id)}}" style="cursor:pointer" opacity="${{op}}">
+      <title>${{tooltipText}}</title>
       <rect x="${{p.x - w/2}}" y="${{p.y - h/2}}" width="${{w}}" height="${{h}}" rx="5" fill="${{fill}}" stroke="${{isSel ? '#ffffff' : border}}" stroke-width="${{isSel ? 2.4 : 1.2}}" />
-      <text x="${{p.x - w/2 + 7}}" y="${{p.y + 4}}" fill="#e6edf3" font-size="11">${{n.label.slice(0, 26)}}</text>
-      ${{badgeText ? `<text x="${{p.x + w/2 - 6}}" y="${{p.y + 4}}" text-anchor="end" fill="#e6edf3" font-size="10" font-weight="700">${{badgeText}}</text>` : ''}}
+      <text x="${{p.x - w/2 + 7}}" y="${{p.y + 4}}" fill="#e6edf3" font-size="11">${{labelText}}</text>
+      ${{badgeText ? `<text x="${{p.x + w/2 - 6}}" y="${{p.y + 4}}" text-anchor="end" fill="#e6edf3" font-size="10" font-weight="700">${{esc(badgeText)}}</text>` : ''}}
     </g>`;
   }});
 
@@ -381,11 +410,11 @@ function renderInspector() {{
       .sort((a, b) => b.norm - a.norm)
       .slice(0, 10);
     const maxN = Math.max(0.01, ...rows.map(r => r.norm));
-    sensHtml = '<h3>Top Morris Sensitivities (' + selRegime.value + ' / ' + selMode.value + ')</h3>' + rows.map(r => {{
+    sensHtml = '<h3>Top Morris Sensitivities (' + esc(selRegime.value) + ' / ' + esc(selMode.value) + ')</h3>' + rows.map(r => {{
       const pct = Math.min(100, (r.norm / maxN) * 100);
       const col = r.mu_signed >= 0 ? 'var(--pos)' : 'var(--neg)';
       return `<div class="bar-row">
-        <div class="bar-label"><span>${{r.mid}}</span><span>&mu;=${{r.mu_signed >= 0 ? '+' : ''}}${{r.mu_signed.toFixed(4)}} (&sigma;=${{r.sigma.toFixed(4)}})</span></div>
+        <div class="bar-label"><span>${{esc(r.mid)}}</span><span>&mu;=${{r.mu_signed >= 0 ? '+' : ''}}${{r.mu_signed.toFixed(4)}} (&sigma;=${{r.sigma.toFixed(4)}})</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${{pct}}%;background:${{col}}"></div></div>
       </div>`;
     }}).join('');
@@ -397,33 +426,33 @@ function renderInspector() {{
       .sort((a, b) => b.mu_star - a.mu_star)
       .slice(0, 10);
     const maxM = Math.max(1e-6, ...rows.map(r => r.mu_star));
-    sensHtml = '<h3>Top Driving Knobs (' + selRegime.value + ' / ' + selMode.value + ')</h3>' + rows.map(r => {{
+    sensHtml = '<h3>Top Driving Knobs (' + esc(selRegime.value) + ' / ' + esc(selMode.value) + ')</h3>' + rows.map(r => {{
       const pct = Math.min(100, (r.mu_star / maxM) * 100);
       const col = r.mu_signed >= 0 ? 'var(--pos)' : 'var(--neg)';
       return `<div class="bar-row">
-        <div class="bar-label"><span>${{r.kid}}</span><span>&mu;=${{r.mu_signed >= 0 ? '+' : ''}}${{r.mu_signed.toFixed(4)}}</span></div>
+        <div class="bar-label"><span>${{esc(r.kid)}}</span><span>&mu;=${{r.mu_signed >= 0 ? '+' : ''}}${{r.mu_signed.toFixed(4)}}</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${{pct}}%;background:${{col}}"></div></div>
       </div>`;
     }}).join('');
   }}
 
   const edgeList = (arr, dir) => arr.length === 0 ? '<div style="color:var(--muted)">None</div>' : arr.map(e => {{
-    const other = dir === 'in' ? e.src : e.dst;
+    const other = esc(dir === 'in' ? e.src : e.dst);
     const sgn = e.expected_sign > 0 ? '+' : (e.expected_sign < 0 ? '-' : '~');
     return `<div style="margin:5px 0;padding:6px;background:var(--panel2);border-radius:5px;">
-      <div><strong>${{dir === 'in' ? other + ' &rarr; ' : '&rarr; ' + other}}</strong> <span class="pill info">${{e.kind}} (${{sgn}})</span></div>
-      <div style="color:var(--muted);margin-top:2px;">${{e.mechanism}}</div>
+      <div><strong>${{dir === 'in' ? other + ' &rarr; ' : '&rarr; ' + other}}</strong> <span class="pill info">${{esc(e.kind)}} (${{sgn}})</span></div>
+      <div style="color:var(--muted);margin-top:2px;">${{esc(e.mechanism)}}</div>
     </div>`;
   }}).join('');
 
   el.innerHTML = `
-    <h2>${{n.label}}</h2>
-    <p style="color:var(--muted);margin-top:0">${{n.description || ''}}</p>
+    <h2>${{esc(n.label)}}</h2>
+    <p style="color:var(--muted);margin-top:0">${{esc(n.description || '')}}</p>
     <div class="kv">
-      <div class="k">ID / Kind</div><div><code>${{n.id}}</code> (${{n.kind}})</div>
-      <div class="k">Domain</div><div>${{n.domain}} | Sign: ${{n.sign_convention}}</div>
-      <div class="k">Code Anchor</div><div><code>${{n.module_path || '-'}} :: ${{n.symbol || '-'}}</code></div>
-      <div class="k">Default / Range</div><div>${{n.default_value ?? '-'}} ${{n.unit || ''}} [${{n.sweep_low ?? '-'}}, ${{n.sweep_high ?? '-'}}]</div>
+      <div class="k">ID / Kind</div><div><code>${{esc(n.id)}}</code> (${{esc(n.kind)}})</div>
+      <div class="k">Domain</div><div>${{esc(n.domain)}} | Sign: ${{esc(n.sign_convention)}}</div>
+      <div class="k">Code Anchor</div><div><code>${{esc(n.module_path || '-')}} :: ${{esc(n.symbol || '-')}}</code></div>
+      <div class="k">Default / Range</div><div>${{esc(n.default_value ?? '-')}} ${{esc(n.unit || '')}} [${{esc(n.sweep_low ?? '-')}}, ${{esc(n.sweep_high ?? '-')}}]</div>
     </div>
     ${{sensHtml}}
     <h3>Incoming Edges (${{incoming.length}})</h3>
@@ -442,14 +471,14 @@ function renderInteractions() {{
   }}
   grid.innerHTML = INTERACTIONS.map(item => {{
     const m = item.metrics && item.metrics[mid];
-    if (!m) return `<div class="card"><h3>${{item.knob_a}} &times; ${{item.knob_b}}</h3><p style="color:var(--muted)">Metric ${{mid}} unavailable in ${{item.regime}}.</p></div>`;
+    if (!m) return `<div class="card"><h3>${{esc(item.knob_a)}} &times; ${{esc(item.knob_b)}}</h3><p style="color:var(--muted)">Metric ${{esc(mid)}} unavailable in ${{esc(item.regime)}}.</p></div>`;
     const flat = m.grid.flat();
     const mn = Math.min(...flat), mx = Math.max(...flat);
     const n = item.ys.length;
     let cells = `<div class="heat" style="grid-template-columns: 70px repeat(${{n}}, 1fr)">`;
-    cells += `<div></div>` + item.ys.map(y => `<div style="text-align:center;color:var(--muted);font-size:11px">${{item.knob_b}}=${{y}}</div>`).join('');
+    cells += `<div></div>` + item.ys.map(y => `<div style="text-align:center;color:var(--muted);font-size:11px">${{esc(item.knob_b)}}=${{esc(y)}}</div>`).join('');
     item.xs.forEach((x, i) => {{
-      cells += `<div style="color:var(--muted);font-size:11px;display:flex;align-items:center">${{x}}</div>`;
+      cells += `<div style="color:var(--muted);font-size:11px;display:flex;align-items:center">${{esc(x)}}</div>`;
       item.ys.forEach((y, j) => {{
         const v = m.grid[i][j];
         const t = mx > mn ? (v - mn) / (mx - mn) : 0.5;
@@ -459,11 +488,11 @@ function renderInteractions() {{
     }});
     cells += '</div>';
     return `<div class="card">
-      <h3>${{item.knob_a}} &times; ${{item.knob_b}} <span style="color:var(--muted);font-size:11px">(${{item.regime}})</span></h3>
+      <h3>${{esc(item.knob_a)}} &times; ${{esc(item.knob_b)}} <span style="color:var(--muted);font-size:11px">(${{esc(item.regime)}})</span></h3>
       <div class="kv">
-        <div class="k">Main S1(${{item.knob_a}})</div><div>${{(m.s1_a * 100).toFixed(1)}}%</div>
-        <div class="k">Main S1(${{item.knob_b}})</div><div>${{(m.s1_b * 100).toFixed(1)}}%</div>
-        <div class="k">Interaction S_int</div><div><strong>${{(m.s_int * 100).toFixed(1)}}%</strong> (span=${{m.span}})</div>
+        <div class="k">Main S1(${{esc(item.knob_a)}})</div><div>${{(m.s1_a * 100).toFixed(1)}}%</div>
+        <div class="k">Main S1(${{esc(item.knob_b)}})</div><div>${{(m.s1_b * 100).toFixed(1)}}%</div>
+        <div class="k">Interaction S_int</div><div><strong>${{(m.s_int * 100).toFixed(1)}}%</strong> (span=${{esc(m.span)}})</div>
       </div>
       ${{cells}}
     </div>`;
@@ -476,15 +505,26 @@ function renderSimReal() {{
   if (TWINS.length) {{
     html += '<h2>Baseline Digital Twin Calibration (Real Drive vs. VirtualCX5World)</h2>';
     html += TWINS.map(tw => {{
-      const p = tw.parity;
+      const p = tw.parity || {{}};
       const fp = tw.fitted_plant || {{}};
+      const twinInvalid = Boolean(tw.twin_invalid || p.twin_invalid || p.status === 'twin_invalid');
+      const invalidReasons = Array.isArray(p.invalid_reasons) ? p.invalid_reasons : (Array.isArray(tw.invalid_reasons) ? tw.invalid_reasons : []);
+      const clipPinned = tw.clip_pinned_fields || fp.clip_pinned_fields || (tw.plant_fit_diagnostics && tw.plant_fit_diagnostics.clip_pinned_fields) || [];
+      const invalidDetail = tw.twin_invalid_reason || (invalidReasons.length ? invalidReasons.join('; ') : '');
+      const statusBadge = twinInvalid
+        ? `<span class="pill error">TWIN INVALID${{invalidDetail ? ': ' + esc(invalidDetail) : ''}}</span>`
+        : (p.status ? `<span class="pill ${{p.status === 'scored' ? 'good' : 'medium'}}">${{esc(p.status)}}</span>` : '');
+      const clipHtml = (Array.isArray(clipPinned) && clipPinned.length)
+        ? `<p><span class="pill medium">Clip-Pinned Plant Fit Fields</span> <code>${{esc(clipPinned.join(', '))}}</code></p>`
+        : '';
       const rows = Object.entries(p.per_metric || {{}})
         .filter(([, v]) => v.grade !== 'unavailable')
-        .map(([mid, v]) => `<tr><td>${{mid}}</td><td>${{v.real}}</td><td>${{v.sim}}</td><td>${{v.abs_err >= 0 ? '+' : ''}}${{v.abs_err}}</td><td>${{(v.rel_err * 100).toFixed(1)}}%</td><td><span class="pill ${{v.grade}}">${{v.grade}}</span></td></tr>`)
+        .map(([mid, v]) => `<tr><td>${{esc(mid)}}</td><td>${{esc(v.real)}}</td><td>${{esc(v.sim)}}</td><td>${{v.abs_err >= 0 ? '+' : ''}}${{esc(v.abs_err)}}</td><td>${{(v.rel_err * 100).toFixed(1)}}%</td><td><span class="pill ${{esc(v.grade)}}">${{esc(v.grade)}}</span></td></tr>`)
         .join('');
       return `<div class="card" style="margin-bottom:14px">
-        <h3>${{tw.label}} &mdash; Parity Good/Moderate: ${{p.good_or_moderate_pct}}% (${{p.good_count}} good, ${{p.moderate_count}} mod, ${{p.divergent_count}} divergent)</h3>
-        <p style="color:var(--muted)">Fitted Plant: tau=${{fp.rack_tau_s}}s, delay=${{fp.steer_delay_s}}s, stiction=${{fp.rack_stiction_counts}} counts (kin=${{fp.rack_kinetic_frac}}), L/R=${{fp.left_gain}}/${{fp.right_gain}}, curv_noise=${{fp.curv_noise_std}} | Track: ${{tw.track_length_m}} m</p>
+        <h3>${{esc(tw.label)}} ${{statusBadge}} &mdash; Parity Good/Moderate: ${{esc(p.good_or_moderate_pct)}}% (${{esc(p.good_count)}} good, ${{esc(p.moderate_count)}} mod, ${{esc(p.divergent_count)}} divergent)</h3>
+        ${{clipHtml}}
+        <p style="color:var(--muted)">Fitted Plant: tau=${{esc(fp.rack_tau_s)}}s, delay=${{esc(fp.steer_delay_s)}}s, stiction=${{esc(fp.rack_stiction_counts)}} counts (kin=${{esc(fp.rack_kinetic_frac)}}), L/R=${{esc(fp.left_gain)}}/${{esc(fp.right_gain)}}, curv_noise=${{esc(fp.curv_noise_std)}} | Track: ${{esc(tw.track_length_m)}} m</p>
         <table><thead><tr><th>Metric</th><th>Real</th><th>Sim</th><th>Sim - Real</th><th>Rel Err</th><th>Grade</th></tr></thead><tbody>${{rows}}</tbody></table>
       </div>`;
     }}).join('');
@@ -497,11 +537,12 @@ function renderSimReal() {{
     html += DIFFS.map(df => {{
       const rows = Object.entries(df.per_metric || {{}})
         .filter(([, v]) => v.localization !== 'below_noise')
-        .map(([mid, v]) => `<tr><td>${{mid}}</td><td>${{v.delta_real >= 0 ? '+' : ''}}${{v.delta_real}}</td><td>${{v.delta_sim >= 0 ? '+' : ''}}${{v.delta_sim}}</td><td>${{v.sign_match ? 'YES' : 'NO'}}</td><td>${{v.gain_ratio ?? '-'}}</td><td><span class="pill ${{v.localization}}">${{v.localization}}</span></td></tr>`)
+        .map(([mid, v]) => `<tr><td>${{esc(mid)}}</td><td>${{v.delta_real >= 0 ? '+' : ''}}${{esc(v.delta_real)}}</td><td>${{v.delta_sim >= 0 ? '+' : ''}}${{esc(v.delta_sim)}}</td><td>${{v.sign_match ? 'YES' : 'NO'}}</td><td>${{esc(v.gain_ratio ?? '-')}}</td><td><span class="pill ${{esc(v.localization)}}">${{esc(v.localization)}}</span></td></tr>`)
         .join('');
+      const summary = df.summary || {{}};
       return `<div class="card" style="margin-bottom:14px">
-        <h3>${{df.pair_id}} <span class="pill ${{df.confidence}}">${{df.confidence}}</span> <span class="pill ${{df.confounder_status}}">${{df.confounder_status}}</span></h3>
-        <p style="color:var(--muted)">Changed: <code>${{JSON.stringify(df.changed_knobs)}}</code> | Sign Agreement: ${{df.summary.sign_agreement_rate ?? '-'}} | Median Gain Ratio: ${{df.summary.median_gain_ratio ?? '-'}} | Confounders: ${{(df.confounders || []).join(', ') || 'none'}}</p>
+        <h3>${{esc(df.pair_id)}} <span class="pill ${{esc(df.confidence)}}">${{esc(df.confidence)}}</span> <span class="pill ${{esc(df.confounder_status)}}">${{esc(df.confounder_status)}}</span></h3>
+        <p style="color:var(--muted)">Changed: <code>${{esc(JSON.stringify(df.changed_knobs))}}</code> | Sign Agreement: ${{esc(summary.sign_agreement_rate ?? '-')}} | Median Gain Ratio: ${{esc(summary.median_gain_ratio ?? '-')}} | Confounders: ${{esc((df.confounders || []).join(', ') || 'none')}}</p>
         <table><thead><tr><th>Metric</th><th>&Delta;Real</th><th>&Delta;Sim</th><th>Sign Match</th><th>&Delta;Real/&Delta;Sim</th><th>Localization</th></tr></thead><tbody>${{rows || '<tr><td colspan=6 style="color:var(--muted)">All deltas below noise floor.</td></tr>'}}</tbody></table>
       </div>`;
     }}).join('');
@@ -511,22 +552,42 @@ function renderSimReal() {{
 
 function renderAudit() {{
   const el = document.getElementById('audit-content');
-  const checks = Object.entries(AUDIT.checks || {{}}).map(([k, v]) => `<tr>
-    <td><code>${{k}}</code></td>
+  let provHtml = '';
+  if (PROVENANCE) {{
+    const digests = Object.entries(PROVENANCE.file_digests || {{}})
+      .map(([fn, h]) => `<code>${{esc(fn)}}:${{esc(h)}}</code>`)
+      .join(', ');
+    provHtml = `
+      <h2>Bundle Provenance</h2>
+      <div class="card" style="margin-bottom:16px">
+        <div class="kv">
+          <div class="k">StarPilot Commit</div><div><code>${{esc(PROVENANCE.starpilot_commit || 'unknown')}}</code></div>
+          <div class="k">Param-Graph Commit</div><div><code>${{esc(PROVENANCE.param_graph_commit || 'unknown')}}</code></div>
+          <div class="k">Generated (UTC)</div><div>${{esc(PROVENANCE.generated_at_utc || 'unknown')}}</div>
+          ${{PROVENANCE.last_attached_at_utc ? `<div class="k">Last Attached (UTC)</div><div>${{esc(PROVENANCE.last_attached_at_utc)}}</div>` : ''}}
+          ${{digests ? `<div class="k">Key File SHA-256</div><div>${{digests}}</div>` : ''}}
+        </div>
+      </div>
+    `;
+  }}
+
+  const checks = Object.entries((AUDIT && AUDIT.checks) || {{}}).map(([k, v]) => `<tr>
+    <td><code>${{esc(k)}}</code></td>
     <td><span class="pill ${{v.passed ? 'good' : 'error'}}">${{v.passed ? 'PASS' : 'FAIL'}}</span></td>
     <td>${{(v.issues || []).length}}</td>
-    <td>${{(v.issues || []).map(i => i.message).join('; ') || 'Clean'}}</td>
+    <td>${{esc((v.issues || []).map(i => i.message).join('; ') || 'Clean')}}</td>
   </tr>`).join('');
 
   const anomRows = ANOMALIES.map(a => `<tr>
-    <td><span class="pill ${{a.severity}}">${{a.severity}}</span></td>
-    <td><code>${{a.kind}}</code></td>
-    <td>${{a.regime || 'all'}}</td>
-    <td><code>${{a.knob_id || '-'}}</code></td>
-    <td>${{a.message}}</td>
+    <td><span class="pill ${{esc(a.severity)}}">${{esc(a.severity)}}</span></td>
+    <td><code>${{esc(a.kind)}}</code></td>
+    <td>${{esc(a.regime || 'all')}}</td>
+    <td><code>${{esc(a.knob_id || '-')}}</code></td>
+    <td>${{esc(a.message)}}</td>
   </tr>`).join('');
 
   el.innerHTML = `
+    ${{provHtml}}
     <h2>Graph Self-Verification Audits (Finding Bugs in the Graph)</h2>
     <table style="margin-bottom:16px"><thead><tr><th>Audit Check</th><th>Status</th><th>Issues</th><th>Details</th></tr></thead><tbody>${{checks || '<tr><td colspan=4>No audit record in bundle.</td></tr>'}}</tbody></table>
     <h2>Controller &amp; Simulator Anomalies Detected by Sweeps</h2>
@@ -552,11 +613,11 @@ renderAudit();
 
 def write_workbench_html(bundle: Mapping[str, Any], out_path: str | Path, *, title: str = "Mazda CX-5 TI Parameter Relationship Workbench") -> Path:
   """Render and write the privacy-audited interactive HTML workbench."""
-  html = render_workbench_html(bundle, title=title)
-  priv_html = audit_privacy(html)
+  html_str = render_workbench_html(bundle, title=title)
+  priv_html = audit_privacy(html_str)
   if not priv_html["passed"]:
     raise ValueError(f"Privacy audit failed on rendered HTML: {priv_html['issues']}")
   path = Path(out_path)
   path.parent.mkdir(parents=True, exist_ok=True)
-  path.write_text(html, encoding="utf-8")
+  path.write_text(html_str, encoding="utf-8")
   return path

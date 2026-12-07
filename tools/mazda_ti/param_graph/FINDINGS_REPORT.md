@@ -109,3 +109,21 @@ Calibrating `VirtualCX5World` (`world_physics.py` + `world_runner.py`) with $v^2
 3. **Optional `LatControlTorque` / `TractionGuard` follow-ups (sim-first, then preflight-gated):**
    - Test attenuating or gating `friction_torque` relay during `slip_inhibit` in `VirtualCX5World` (checking both wet puddles and dry-side holding).
    - Evaluate whether a **corroborated Stage-1 rule** (e.g., medium wheel drag `0.45–0.75 m/s` *simultaneously* with `yaw_err >= 0.55 m/s²` — matching segs 46/47 without false-triggering on dry potholes) improves asymmetric puddle-pull recovery without hurting dry false-positive margin.
+
+---
+
+## 7. Addendum: Live Code Sync (`28f45e8209`) & Dual-Review Hardening (`2026-12-07`)
+
+Following independent read-only audits by Codex Astra (`gpt-6.2-astra`) and Claude Fable (`fable`), the parameter graph and simulator calibration hooks were hardened and re-swept against live StarPilot (`28f45e8209` + `551c2625e9` + Track A physics fixes):
+
+- **Findings 1 & 4 resolved in production StarPilot (`28f45e8209`):**
+  - `LatControlTorque` now gates the breakaway friction relay off during `slip_inhibit`, and `CarController` applies slip-only `TI_STEER_SLIP_DELTA_DOWN = 25` counts/tick when `_slip_fast_release_active` fires while keeping dry `TI_STEER_DELTA_DOWN = 15`.
+  - Re-sweeping the 2D `SLIP_WHIP_DAMP_MAX × TiSteerDeltaDown` surface on live code confirms the bottleneck is **eliminated**: `slip_whip_active_pct` interaction dropped from **`S_int = 0.24` → `0.004`** (`S1_a = 0.994` on `SLIP_WHIP_DAMP_MAX`, `S1_b = 0.002` on dry `TiSteerDeltaDown`), cutting whip duration `0.577% → 0.377–0.400%` cleanly even at dry `TiSteerDeltaDown = 15`.
+  - Note: `TiSteerDeltaDown` is explicitly excluded from `ti_ab.py` on-car A/B alternation; keep dry `TiSteerDeltaDown = 15` and rely on `TI_STEER_SLIP_DELTA_DOWN = 25` during slip.
+- **First on-car `SteerKP` (`0.50 ↔ 0.65`) A/B (`rlogs-0028`):**
+  - Enforcing strict committed-block (`reason == "done"`) accounting in `split_ab_metrics_from_event_stream` revealed `rlogs-0028` contained **only 1 completed A block + 1 completed B block** alongside **6 voided blocks**. A future dry highway/commute drive with **`>= 3` completed A/B block pairs** is needed for statistically powered `block_stats` bootstrap CIs and `verified` eligibility.
+- **Twin plausibility & paired Morris hardening:**
+  - `wet_0026_seg38_40` is now honestly flagged **`twin_invalid`** (`excessive_lane_crossings`, `road_load_mismatch`, `unphysical_min_clearance`, plus `clip_pinned_fields` from `fit_plant_from_rlog`).
+  - `dry_fof223_seg11_13` scores **`73.3%`** (`status=scored`) with LSB-corrected `sas_noise_deg = 0.0486°` and properly applied `rack_kinetic_frac`.
+  - Pairing frozen vs. active Morris trajectories (`n=4`, common random numbers) and routing anomalies through `metric_noise_floor` reduced `autotuner_pushback` flags from **`235` → `21`**.
+  - All CLI output paths (`sweep`, `attach`, `validate-*`, `query --format json|md`, `render`) now enforce a hard pre-publication privacy gate and record StarPilot commit + source-file provenance.
