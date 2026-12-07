@@ -13,7 +13,21 @@ differential validator for the StarPilot Mazda CX-5 Gen1 TI (`mazda-ti-port`) st
 | `sensitivity_sweep.py` | Multi-regime `VirtualCX5World` Morris screening (Autotuners Active vs. Frozen, including `wet_hydroplane_48`), 2D ANOVA/Sobol interaction grids, and automatic anomaly detectors (`dead_knob`, `sign_flip`, `autotuner_pushback`, `strong_interaction`). |
 | `sim_real_validator.py` | Baseline digital-twin parity against real drives (`fit_plant_from_rlog` including Stribeck breakaway stiction + vision curvature jitter) and differential validation (`Delta_sim` vs. `Delta_real`) with confounder gating and 3-way fault localization. |
 | `render_graph.py` | Self-contained offline interactive HTML workbench (zero external CDNs, privacy-audited before write). |
-| `test_param_graph.py` | Unit + planted-bug canary test suite covering all 6 graph-verification checks and real `VirtualCX5World` regression canaries. |
+| `query.py` | Fast native-Python (`<0.2 s`, no Docker) agent query engine (`summary`, `explain`, `paths`, `rank`, `what-if`, `interactions`, `sim-real`) returning privacy-audited Markdown or JSON. |
+| `test_param_graph.py` | Unit + planted-bug canary test suite covering all 6 graph-verification checks, agent query tools, and real `VirtualCX5World` regression canaries. |
+
+## Fast Native-Python Agent Queries (No Docker Required)
+
+Query the AST-verified graph and latest `C:/Temp/param_graph/bundle.json` directly from Python (`--format md|json`):
+```powershell
+python -m tools.mazda_ti.param_graph.cli summary
+python -m tools.mazda_ti.param_graph.cli explain SteerKP --regime wet_hydroplane_48
+python -m tools.mazda_ti.param_graph.cli paths SLIP_WHIP_DAMP_MAX slip_whip_active_pct
+python -m tools.mazda_ti.param_graph.cli rank slip_whip_active_pct --regime wet_hydroplane_48
+python -m tools.mazda_ti.param_graph.cli what-if TiSteerDeltaDown --from 15 --to 28 --regime wet_hydroplane_48
+python -m tools.mazda_ti.param_graph.cli interactions --regime wet_hydroplane_48 --min-s-int 0.15
+python -m tools.mazda_ti.param_graph.cli sim-real
+```
 
 ## Running Inside `starpilot-preflight:latest`
 

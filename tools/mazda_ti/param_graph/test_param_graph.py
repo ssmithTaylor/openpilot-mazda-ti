@@ -35,6 +35,16 @@ from tools.mazda_ti.param_graph.graph_audit import (
   run_all_graph_audits,
 )
 from tools.mazda_ti.param_graph.graph_spec import build_graph_dict
+from tools.mazda_ti.param_graph.query import (
+  explain_node,
+  find_causal_paths,
+  format_query_markdown,
+  predict_change,
+  query_interactions,
+  rank_drivers,
+  summarize_graph_and_bundle,
+  summarize_sim_real_trust,
+)
 from tools.mazda_ti.param_graph.render_graph import render_workbench_html
 from tools.mazda_ti.param_graph.sensitivity_sweep import (
   RegimeSpec,
@@ -484,6 +494,110 @@ class TestParamGraphSelfVerification(unittest.TestCase):
       m0["slip_max_wheel_rate_deg_s"],
       f"SLIP_WHIP_DAMP_MAX+TiSteerDeltaDown=45 did not reduce peak whip rate: fast={m2['slip_max_wheel_rate_deg_s']} vs nodamp={m0['slip_max_wheel_rate_deg_s']}",
     )
+
+  def test_10_agent_query_tools_and_privacy_gate(self):
+    """Verify all 7 native-Python agent query tools, pushback/2D warnings, and privacy blocking."""
+    fake_bundle = {
+      "graph": build_graph_dict(),
+      "audit": {"passed": True, "issue_count": 0},
+      "sweep": {
+        "regimes": {
+          "wet_hydroplane_48": {
+            "label": "Wet Road + Hydroplane Puddles (48 mph)",
+            "init_speed_mph": 48.0,
+            "modes": {
+              "active": {
+                "baseline": {"slip_whip_active_pct": 0.44, "slip_peak_lat_err_m": 0.31},
+                "morris": {
+                  "SLIP_WHIP_DAMP_MAX": {
+                    "slip_whip_active_pct": {"mu_signed": -0.18, "mu_star": 0.18, "sigma": 0.04, "n": 2},
+                  },
+                  "TiSteerDeltaDown": {
+                    "slip_whip_active_pct": {"mu_signed": -0.09, "mu_star": 0.12, "sigma": 0.14, "n": 2},
+                  },
+                },
+              },
+              "frozen": {
+                "baseline": {"slip_whip_active_pct": 0.44, "slip_peak_lat_err_m": 0.31},
+                "morris": {
+                  "SLIP_WHIP_DAMP_MAX": {
+                    "slip_whip_active_pct": {"mu_signed": -0.20, "mu_star": 0.20, "sigma": 0.03, "n": 2},
+                  },
+                  "TiSteerDeltaDown": {
+                    "slip_whip_active_pct": {"mu_signed": -0.25, "mu_star": 0.25, "sigma": 0.05, "n": 2},
+                  },
+                },
+              },
+            },
+          },
+        },
+        "interactions": [
+          {
+            "regime": "wet_hydroplane_48",
+            "knob_a": "SLIP_WHIP_DAMP_MAX",
+            "knob_b": "TiSteerDeltaDown",
+            "xs": [0.0, 0.425, 0.85],
+            "ys": [10.0, 25.0, 40.0],
+            "metrics": {
+              "slip_whip_active_pct": {
+                "s1_a": 0.51, "s1_b": 0.25, "s_int": 0.24, "span": 0.21,
+                "grid": [[0.52, 0.55, 0.55], [0.51, 0.35, 0.35], [0.52, 0.34, 0.34]],
+              },
+            },
+          },
+        ],
+        "anomalies": [],
+      },
+      "baseline_twins": [
+        {
+          "label": "dry_route",
+          "fitted_plant": {"rack_stiction_counts": 62.0},
+          "parity": {
+            "status": "scored",
+            "good_or_moderate_pct": 70.0,
+            "good_count": 7, "moderate_count": 0, "divergent_count": 3,
+            "per_metric": {
+              "curve_track_rmse": {"real": 0.20, "sim": 0.21, "rel_err": 0.05, "grade": "good"},
+              "straight_chatter_rev_s": {"real": 3.1, "sim": 0.8, "rel_err": 0.74, "grade": "divergent"},
+            },
+          },
+        },
+      ],
+      "differential_validations": [],
+    }
+
+    s = summarize_graph_and_bundle(fake_bundle)
+    self.assertEqual(s["node_count"], len(build_graph_dict()["nodes"]))
+    self.assertTrue(s["audit"]["passed"])
+    self.assertIn("hub_tire_traction_slip", format_query_markdown("summary", s))
+
+    p = find_causal_paths("SLIP_WHIP_DAMP_MAX", "slip_whip_active_pct", bundle=fake_bundle)
+    self.assertGreaterEqual(p["path_count"], 1)
+    self.assertEqual(p["paths"][0]["chain"][0], "SLIP_WHIP_DAMP_MAX")
+    self.assertEqual(p["paths"][0]["chain"][-1], "metric:slip_whip_active_pct")
+
+    ex = explain_node("steerkp", bundle=fake_bundle)  # case-insensitive lookup
+    self.assertEqual(ex["node"]["id"], "SteerKP")
+    self.assertIn("SteerKP", format_query_markdown("explain", ex))
+
+    rk = rank_drivers("slip_whip_active_pct", bundle=fake_bundle, regime="wet_hydroplane_48")
+    self.assertEqual(rk["drivers"][0]["knob_id"], "SLIP_WHIP_DAMP_MAX")
+
+    wi = predict_change("TiSteerDeltaDown", from_value=15.0, to_value=28.0, bundle=fake_bundle, regime="wet_hydroplane_48")
+    self.assertFalse(wi["real_world_ab_verified"])
+    self.assertTrue(any("SLIP_WHIP_DAMP_MAX" in w for w in wi["warnings"]))
+    self.assertIn("Coupled 2D Grid Corners", format_query_markdown("what-if", wi))
+
+    qi = query_interactions(bundle=fake_bundle, knob="TiSteerDeltaDown", min_s_int=0.20)
+    self.assertEqual(qi["count"], 1)
+    self.assertEqual(qi["interactions"][0]["min_corner"]["value"], 0.34)
+
+    sr = summarize_sim_real_trust(fake_bundle)
+    self.assertIn("dry_route", format_query_markdown("sim-real", sr))
+
+    # Planted privacy leak must be blocked by format_query_markdown
+    with self.assertRaises(ValueError):
+      format_query_markdown("summary", {"note": "ssh 192.168.1.50"})
 
 
 if __name__ == "__main__":
