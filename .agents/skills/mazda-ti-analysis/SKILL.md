@@ -1,6 +1,13 @@
 ---
 name: mazda-ti-analysis
-description: Work on the Mazda CX-5 Gen1 TI StarPilot port (lateral control, online EPS stiction/FC_RATIO autotuning, curve slowing, road memory, software cruise/SLC/E2E, wet-road/hydroplaning TractionGuard, Docker preflight, Comma 3X deploy), query the parameter relationship graph and 2D sensitivity/interaction workbench, run sim-to-real / ti_ab A/B validations, analyze drive rlogs/qlogs, look up project terminology/sign conventions, or run fixed-motion replay and qualification audits.
+description: >-
+  Use this skill whenever the user works on the Mazda CX-5 Gen1 Torque Interceptor (TI) StarPilot
+  port, asks how to tune the car or understand parameter couplings/interdependencies, asks what
+  happens if a setting is changed (what-if / sensitivity / 2D interactions / workbench), investigates
+  lateral control, online EPS stiction/FC_RATIO autotuning, curve slowing, road memory, software
+  cruise/SLC/E2E, or wet-road/hydroplaning traction control, runs VirtualCX5World / Docker preflight,
+  deploys to Comma 3X, validates sim-to-real or ti_ab A/B drive logs, analyzes rlogs/qlogs, or checks
+  project terminology, sign conventions, or fixed-motion replay audits.
 ---
 
 # Mazda CX-5 TI Skill Hub
