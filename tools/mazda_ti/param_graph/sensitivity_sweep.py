@@ -315,16 +315,17 @@ class RegimeSpec:
   slc_enabled: bool = False
   curve_enabled: bool = True
   curv_noise_std: float = 0.00003
+  curve_noise_rel: float = 0.0
   road_mu: float = 1.0
   puddle_severity: float = 0.0
 
 
 DEFAULT_REGIMES: tuple[RegimeSpec, ...] = (
   RegimeSpec("hwy_straight_70", "Highway 70 mph (High Stiction)", "highway", 70.0, 95.0, 45.0, use_memory=False, curve_enabled=False),
-  RegimeSpec("commute_twisty_55", "Twisty Commute 55 mph", "twisty", 55.0, 75.0, 95.0, use_memory=True, curve_enabled=True),
-  RegimeSpec("chained_s_curve_50", "Chained S-Curve 50 mph", "s_curve", 50.0, 75.0, 65.0, use_memory=True, curve_enabled=True),
+  RegimeSpec("commute_twisty_55", "Twisty Commute 55 mph", "twisty", 55.0, 75.0, 95.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07),
+  RegimeSpec("chained_s_curve_50", "Chained S-Curve 50 mph", "s_curve", 50.0, 75.0, 65.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07),
   RegimeSpec("low_speed_lkas_32", "Low-Speed LKAS Cliff (25-40 mph)", "side_streets", 35.0, 75.0, 55.0, use_memory=False, curve_enabled=False),
-  RegimeSpec("wet_hydroplane_48", "Wet Road + Hydroplane Puddles (48 mph)", "wet_hydroplane", 48.0, 65.0, 85.0, use_memory=True, curve_enabled=True, road_mu=0.65, puddle_severity=1.0),
+  RegimeSpec("wet_hydroplane_48", "Wet Road + Hydroplane Puddles (48 mph)", "wet_hydroplane", 48.0, 65.0, 85.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07, road_mu=0.65, puddle_severity=1.0),
 )
 
 WET_ONLY_KNOB_IDS: frozenset[str] = frozenset((
@@ -398,6 +399,7 @@ def run_virtual_cx5_point(
     "slc_enabled": regime.slc_enabled,
     "curve_enabled": regime.curve_enabled,
     "curv_noise_std": regime.curv_noise_std,
+    "curve_noise_rel": float(regime.curve_noise_rel),
     "road_mu": float(regime.road_mu),
     "puddle_severity": float(regime.puddle_severity),
     "sas_quantize": bool(sas_quantize),

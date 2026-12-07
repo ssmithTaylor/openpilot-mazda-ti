@@ -73,7 +73,7 @@ KNOB_AND_PLANT_NODES: tuple[NodeSpec, ...] = (
     id="TiSteerDeltaDown", label="TiSteerDeltaDown", kind="knob_param", domain="ti_actuation",
     module_path="opendbc_repo/opendbc/car/mazda/values.py",
     symbol="TI_STEER_DELTA_DOWN", override_target="param:TiSteerDeltaDown",
-    default_value=25.0, sweep_low=10.0, sweep_high=40.0, unit="counts/tick",
+    default_value=15.0, sweep_low=10.0, sweep_high=40.0, unit="counts/tick",
     sign_convention="scalar",
     description="Max TI torque release rate per 10 ms tick on curve unwind and reversals.",
   ),
