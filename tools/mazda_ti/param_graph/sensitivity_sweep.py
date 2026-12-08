@@ -529,13 +529,18 @@ class RegimeSpec:
   road_mu: float = 1.0
   puddle_severity: float = 0.0
   sas_noise_deg: float = 0.0
+  roll_bias_rad: float = 0.0
+  left_gain: float = 1.0
+  right_gain: float = 1.0
+  steer_delay_s: float | None = None
 
 
 DEFAULT_REGIMES: tuple[RegimeSpec, ...] = (
-  RegimeSpec("hwy_straight_70", "Highway 70 mph (High Stiction)", "highway", 70.0, 95.0, 45.0, use_memory=False, curve_enabled=False, sas_noise_deg=0.06),
+  RegimeSpec("hwy_straight_70", "Highway 70 mph (High Stiction)", "highway", 70.0, 95.0, 45.0, use_memory=False, curve_enabled=False, curv_noise_std=0.000045, sas_noise_deg=0.06),
   RegimeSpec("commute_twisty_55", "Twisty Commute 55 mph", "twisty", 55.0, 75.0, 95.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07, sas_noise_deg=0.06),
   RegimeSpec("chained_s_curve_50", "Chained S-Curve 50 mph", "s_curve", 50.0, 75.0, 65.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07, sas_noise_deg=0.06),
   RegimeSpec("low_speed_lkas_32", "Low-Speed LKAS Cliff (25-40 mph)", "side_streets", 35.0, 75.0, 95.0, use_memory=False, slc_enabled=True, curve_enabled=False, sas_noise_deg=0.06),
+  RegimeSpec("twisty_tilted_cold_50", "Twisty Cold + Tilted Mount (50 mph)", "twisty", 50.0, 75.0, 95.0, use_memory=True, curve_enabled=True, curv_noise_std=0.000045, curve_noise_rel=0.07, sas_noise_deg=0.06, roll_bias_rad=0.026, left_gain=0.85, right_gain=0.81),
   RegimeSpec("wet_hydroplane_48", "Wet Road + Hydroplane Puddles (48 mph)", "wet_hydroplane", 48.0, 65.0, 85.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07, road_mu=0.65, puddle_severity=1.0, sas_noise_deg=0.06),
 )
 
@@ -671,9 +676,16 @@ def run_virtual_cx5_point(
     "road_mu": float(regime.road_mu),
     "puddle_severity": float(regime.puddle_severity),
     "sas_quantize": bool(sas_quantize),
+    "roll_bias_rad": float(regime.roll_bias_rad),
+    "left_gain": float(regime.left_gain),
+    "right_gain": float(regime.right_gain),
     "freeze_online_autotuners": bool(freeze_online_autotuners),
     "seed": int(seed),
   }
+  if regime.roll_bias_rad != 0.0:
+    world_kwargs["init_lat_accel_offset"] = -9.81 * float(regime.roll_bias_rad)
+  if regime.steer_delay_s is not None:
+    world_kwargs["steer_delay_s"] = float(regime.steer_delay_s)
   if base_plant is not None:
     world_kwargs["rlog_plant"] = base_plant
   if base_settings is not None:
