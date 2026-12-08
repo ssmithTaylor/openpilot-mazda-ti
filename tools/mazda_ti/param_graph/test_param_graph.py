@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import math
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -24,7 +25,10 @@ import unittest
 from tools.mazda_ti.param_graph import bootstrap_starpilot_paths
 from tools.mazda_ti.param_graph.common_metrics import (
   DriveMetricsAccumulator,
+  EventStreamDecoder,
+  decode_mazda_wheel_speeds_0x215,
   expand_rlog_inputs,
+  iter_decoded_rlog_frames,
   metrics_from_event_stream,
   metrics_from_world_ticks,
 )
@@ -805,6 +809,109 @@ class TestParamGraphSelfVerification(unittest.TestCase):
           rack_stiction_counts=55.0,
         )
         self.assertAlmostEqual(w.car._rack_kinetic_frac, 0.90, places=4)
+
+  def test_13_can_0x215_wheel_speed_fallback(self):
+    """Verify raw CAN 0x215 fallback populates wheel speeds when carState.wheelSpeeds is zero and never overrides non-zero."""
+    def _pack_0x215(fl: float, fr: float, rl: float, rr: float) -> bytes:
+      raw = [int(round((ms * 3.6 + 100.0) / 0.01)) for ms in (fl, fr, rl, rr)]
+      return struct.pack(">HHHH", *raw)
+
+    expected = (21.5, 21.75, 21.25, 21.5)
+    dat_ok = _pack_0x215(*expected)
+    decoded = decode_mazda_wheel_speeds_0x215(dat_ok)
+    self.assertIsNotNone(decoded)
+    for got, exp in zip(decoded, expected):
+      self.assertAlmostEqual(got, exp, places=4)
+
+    # Reject short payload or out-of-range (< 0 or > 80 m/s)
+    self.assertIsNone(decode_mazda_wheel_speeds_0x215(dat_ok[:6]))
+    self.assertIsNone(decode_mazda_wheel_speeds_0x215(struct.pack(">HHHH", 0, 10000, 10000, 10000)))
+    self.assertIsNone(decode_mazda_wheel_speeds_0x215(struct.pack(">HHHH", 65535, 10000, 10000, 10000)))
+
+    t0 = 10_000_000_000
+
+    def _cs_payload(ws_tuple):
+      return SimpleNamespace(
+        vEgo=21.5, steeringAngleDeg=0.0, steeringRateDeg=0.0, steeringPressed=False,
+        vCruise=80.0,
+        cruiseState=SimpleNamespace(enabled=True, speed=21.5, speedCluster=21.5),
+        wheelSpeeds=SimpleNamespace(fl=ws_tuple[0], fr=ws_tuple[1], rl=ws_tuple[2], rr=ws_tuple[3]),
+      )
+
+    # 1. Zero carState.wheelSpeeds + valid CAN 0x215 (src=0) -> populates identically to direct carState.wheelSpeeds
+    evs_zero_with_can = [
+      _mock_ev("carControl", t0, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=0.05))),
+      _mock_ev("can", t0, [SimpleNamespace(address=0x215, src=0, dat=dat_ok)]),
+      _mock_ev("carState", t0 + 10_000_000, _cs_payload((0.0, 0.0, 0.0, 0.0))),
+    ]
+    evs_direct_cs = [
+      _mock_ev("carControl", t0, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=0.05))),
+      _mock_ev("carState", t0 + 10_000_000, _cs_payload(expected)),
+    ]
+
+    captured_fallback: list[tuple[float, float, float, float]] = []
+    captured_direct: list[tuple[float, float, float, float]] = []
+
+    class _StubGuard:
+      early_slip = False
+      caution_active = False
+      yaw_err = 0.0
+      def __init__(self, sink):
+        self._sink = sink
+      def update(self, **kwargs):
+        self._sink.append((kwargs["fl"], kwargs["fr"], kwargs["rl"], kwargs["rr"]))
+        return False
+
+    class _StubVM:
+      def calc_curvature(self, *_args):
+        return 0.0
+
+    dec_fb = EventStreamDecoder()
+    dec_fb.t_guard = _StubGuard(captured_fallback)
+    dec_fb.vm_guard = _StubVM()
+    frames_fb = list(dec_fb.iter_frames(evs_zero_with_can))
+
+    dec_dir = EventStreamDecoder()
+    dec_dir.t_guard = _StubGuard(captured_direct)
+    dec_dir.vm_guard = _StubVM()
+    frames_dir = list(dec_dir.iter_frames(evs_direct_cs))
+
+    self.assertEqual(len(frames_fb), 1)
+    self.assertTrue(frames_fb[0][2]["can_ws_fresh"])
+    self.assertFalse(frames_dir[0][2]["can_ws_fresh"])
+    self.assertEqual(len(captured_fallback), 1)
+    self.assertEqual(len(captured_direct), 1)
+    for got_a, got_b, exp in zip(frames_fb[0][2]["wheel_speeds"], frames_dir[0][2]["wheel_speeds"], expected):
+      self.assertAlmostEqual(got_a, exp, places=4)
+      self.assertAlmostEqual(got_a, got_b, places=4)
+    for got_a, got_b in zip(captured_fallback[0], captured_direct[0]):
+      self.assertAlmostEqual(got_a, got_b, places=4)
+
+    # 2. Non-zero carState.wheelSpeeds must NOT be overridden by CAN 0x215
+    cs_nonzero = (25.0, 25.1, 24.9, 25.0)
+    evs_nonzero = [
+      _mock_ev("carControl", t0, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=0.05))),
+      _mock_ev("can", t0, [SimpleNamespace(address=0x215, src=0, dat=_pack_0x215(16.0, 16.0, 16.0, 16.0))]),
+      _mock_ev("carState", t0 + 10_000_000, _cs_payload(cs_nonzero)),
+    ]
+    frames_nz = list(iter_decoded_rlog_frames(evs_nonzero))
+    self.assertEqual(len(frames_nz), 1)
+    self.assertFalse(frames_nz[0][2]["can_ws_fresh"])
+    for got, exp in zip(frames_nz[0][2]["wheel_speeds"], cs_nonzero):
+      self.assertAlmostEqual(got, exp, places=6)
+
+    # 3. Non-bus-0 (src != 0) or invalid 0x215 must NOT populate wheel speeds
+    evs_bad_can = [
+      _mock_ev("carControl", t0, SimpleNamespace(latActive=True, actuators=SimpleNamespace(torque=0.05))),
+      _mock_ev("can", t0, [
+        SimpleNamespace(address=0x215, src=1, dat=dat_ok),
+        SimpleNamespace(address=0x215, src=0, dat=struct.pack(">HHHH", 65535, 65535, 65535, 65535)),
+      ]),
+      _mock_ev("carState", t0 + 10_000_000, _cs_payload((0.0, 0.0, 0.0, 0.0))),
+    ]
+    frames_bad = list(iter_decoded_rlog_frames(evs_bad_can))
+    self.assertFalse(frames_bad[0][2]["can_ws_fresh"])
+    self.assertEqual(frames_bad[0][2]["wheel_speeds"], (0.0, 0.0, 0.0, 0.0))
 
 
 if __name__ == "__main__":

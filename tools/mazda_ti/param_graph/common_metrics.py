@@ -15,6 +15,7 @@ import glob
 import json
 import math
 from pathlib import Path
+import struct
 from typing import Any, Iterable, Iterator, Mapping
 
 import numpy as np
@@ -602,6 +603,18 @@ _ALLOW_INIT_PARAMS = frozenset({
 })
 
 
+def decode_mazda_wheel_speeds_0x215(
+  dat: bytes | bytearray | memoryview,
+) -> tuple[float, float, float, float] | None:
+  """Decode raw Mazda CAN 0x215 (`WHEEL_SPEEDS`) payload into `(fl, fr, rl, rr)` in m/s."""
+  if len(dat) < 8:
+    return None
+  fl, fr, rl, rr = ((v * 0.01 - 100.0) / 3.6 for v in struct.unpack(">HHHH", bytes(dat[:8])))
+  if all(math.isfinite(x) and 0.0 <= x <= 80.0 for x in (fl, fr, rl, rr)):
+    return (fl, fr, rl, rr)
+  return None
+
+
 class EventStreamDecoder:
   """Unified rlog/qlog cereal event-stream decoder shared by single-drive metrics and A/B splitters."""
 
@@ -620,7 +633,6 @@ class EventStreamDecoder:
     self.ws_scale = 1.0 / 3.6
     self.slip_whip_lo = 15.0
     try:
-      from opendbc.can import CANParser
       from opendbc.car.common.conversions import Conversions as CV
       from opendbc.car.vehicle_model import VehicleModel
       from openpilot.selfdrive.controls.lib import latcontrol_torque as lac_mod
@@ -631,6 +643,10 @@ class EventStreamDecoder:
       self.t_guard = TractionGuard()
       self.ws_scale = float(CV.KPH_TO_MS * cp_tg.wheelSpeedFactor)
       self.slip_whip_lo = float(getattr(lac_mod, "SLIP_WHIP_RATE_LO", 15.0))
+    except Exception:
+      pass
+    try:
+      from opendbc.can import CANParser
       self.can_ws_parser = CANParser(
         "mazda_2017",
         [("WHEEL_SPEEDS", 50), ("TRACTION", 50), ("ENGINE_DATA", 100)],
@@ -742,26 +758,27 @@ class EventStreamDecoder:
           except Exception:
             pass
 
-        elif w == "can" and self.can_ws_parser is not None:
+        elif w == "can":
           try:
-            frames = [(m.address, bytes(m.dat), m.src) for m in ev.can if m.src == 0]
-            if frames:
-              self.can_ws_parser.update([(t_ns, frames)])
-              has_ws_frame = any(addr == 0x215 for addr, _, _ in frames)
-              ws_ts_map = self.can_ws_parser.ts_nanos.get("WHEEL_SPEEDS", {})
+            frames: list[tuple[int, bytes, int]] = []
+            raw_ws: tuple[float, float, float, float] | None = None
+            for m in ev.can:
+              if int(getattr(m, "src", -1)) != 0:
+                continue
+              addr = int(getattr(m, "address", -1))
+              dat = bytes(getattr(m, "dat", b""))
+              frames.append((addr, dat, 0))
+              if addr == 0x215 and len(dat) >= 8:
+                decoded = decode_mazda_wheel_speeds_0x215(dat)
+                if decoded is not None:
+                  raw_ws = decoded
+            if raw_ws is not None:
+              can_ws = raw_ws
+              ws_ts = t_ns if t_ns > 0 else 1
               for sig in ("FL", "FR", "RL", "RR"):
-                sig_ts = int(ws_ts_map.get(sig, 0) or 0)
-                if sig_ts > 0:
-                  can_ws_ts[sig] = sig_ts
-                elif has_ws_frame and t_ns > 0:
-                  can_ws_ts[sig] = t_ns
-              ws_d = self.can_ws_parser.vl["WHEEL_SPEEDS"]
-              can_ws = (
-                float(ws_d["FL"]) * self.ws_scale,
-                float(ws_d["FR"]) * self.ws_scale,
-                float(ws_d["RL"]) * self.ws_scale,
-                float(ws_d["RR"]) * self.ws_scale,
-              )
+                can_ws_ts[sig] = ws_ts
+            if frames and self.can_ws_parser is not None:
+              self.can_ws_parser.update([(t_ns, frames)])
               spd_kph = float(self.can_ws_parser.vl["ENGINE_DATA"]["SPEED"])
               tr_ts = int(self.can_ws_parser.ts_nanos["TRACTION"].get("DSC_OFF", 0) or 0)
               if tr_ts > 0:
@@ -995,24 +1012,32 @@ class EventStreamDecoder:
           tr_stage = 0
           slip_whip = False
           yaw_err_val = 0.0
+          ws_obj = getattr(cs, "wheelSpeeds", None)
+          cs_ws = (
+            float(getattr(ws_obj, "fl", 0.0) or 0.0),
+            float(getattr(ws_obj, "fr", 0.0) or 0.0),
+            float(getattr(ws_obj, "rl", 0.0) or 0.0),
+            float(getattr(ws_obj, "rr", 0.0) or 0.0),
+          ) if ws_obj is not None else (0.0, 0.0, 0.0, 0.0)
+          has_cs_ws = all(math.isfinite(wv) for wv in cs_ws) and any(wv > 0.01 for wv in cs_ws)
           can_ws_fresh = False
-          if self.t_guard is not None and self.vm_guard is not None:
-            ws_obj = getattr(cs, "wheelSpeeds", None)
-            if ws_obj is not None and float(getattr(ws_obj, "fl", 0.0)) > 1.0:
-              w_fl, w_fr, w_rl, w_rr = float(ws_obj.fl), float(ws_obj.fr), float(ws_obj.rl), float(ws_obj.rr)
-            else:
-              # Require all 4 CAN wheel speeds updated within 0.25 s of carState (no indefinite stale reuse)
-              can_ws_fresh = (
-                all(can_ws_ts[s] > 0 for s in ("FL", "FR", "RL", "RR"))
-                and (
-                  t_ns == 0
-                  or all(-50_000_000 <= (t_ns - can_ws_ts[s]) <= 250_000_000 for s in ("FL", "FR", "RL", "RR"))
-                )
+          if has_cs_ws:
+            w_fl, w_fr, w_rl, w_rr = cs_ws
+          else:
+            # Fallback to raw CAN 0x215 (src=0) when carState.wheelSpeeds are all <= 0.01
+            # Require all 4 CAN wheel speeds updated within 0.25 s of carState (no indefinite stale reuse)
+            can_ws_fresh = (
+              all(can_ws_ts[s] > 0 for s in ("FL", "FR", "RL", "RR"))
+              and (
+                t_ns == 0
+                or all(-50_000_000 <= (t_ns - can_ws_ts[s]) <= 250_000_000 for s in ("FL", "FR", "RL", "RR"))
               )
-              if can_ws_fresh:
-                w_fl, w_fr, w_rl, w_rr = can_ws
-              else:
-                w_fl = w_fr = w_rl = w_rr = 0.0
+            )
+            if can_ws_fresh:
+              w_fl, w_fr, w_rl, w_rr = can_ws
+            else:
+              w_fl = w_fr = w_rl = w_rr = 0.0
+          if self.t_guard is not None and self.vm_guard is not None:
             can_esp_fresh = (
               can_esp
               and can_esp_ts > 0
@@ -1020,7 +1045,7 @@ class EventStreamDecoder:
             )
             esp_now = bool(getattr(cs, "espActive", False) or can_esp_fresh)
             brk_now = bool(getattr(cs, "brakePressed", False))
-            if w_fl > 1.0 or imu_ok or esp_now:
+            if max(w_fl, w_fr, w_rl, w_rr) > 1.0 or imu_ok or esp_now:
               curv_cur = -float(self.vm_guard.calc_curvature(math.radians(sd - vp_ao), max(v, 0.1), vp_roll))
               trig_s3 = bool(self.t_guard.update(
                 active=lat,
@@ -1089,6 +1114,7 @@ class EventStreamDecoder:
             "ti_ab_events": ab_batch,
             "device_started": device_started,
             "can_ws_fresh": can_ws_fresh,
+            "wheel_speeds": (w_fl, w_fr, w_rl, w_rr),
           }
           yield (t_ns, frame, aux)
     finally:

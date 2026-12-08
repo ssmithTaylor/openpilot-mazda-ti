@@ -9,6 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 import importlib
+import inspect
 import math
 import os
 from pathlib import Path
@@ -533,14 +534,54 @@ class RegimeSpec:
   left_gain: float = 1.0
   right_gain: float = 1.0
   steer_delay_s: float | None = None
+  curv_wander_std: float = 0.0
+  curv_wander_tau_s: float = 1.3
+  realistic_horizon_noise: bool = False
+  horizon_noise_std: float = 0.00020
+  low_torque_gain_scale: float = 1.0
+  rack_tau_s: float | None = None
+  init_lat_delay_s: float | None = None
+  init_lat_accel_offset_err: float = 0.0
+  a_ego_noise_std: float = 0.0
+  long_decel_scale: float = 1.0
+  lkas_clear_kph: float = 52.0
+  lkas_clear_debounce_s: float = 0.0
+  hands_off_torque_noise: bool = False
+  dry_wheel_noise_ms: float = 0.0
+  imu_z_std: float = 0.005
+  sas_can_hz: float = 100.0
+  sas_rate_noise_dps: float = 0.0
+  steer_limited_ipc_lag: bool = False
 
 
 DEFAULT_REGIMES: tuple[RegimeSpec, ...] = (
-  RegimeSpec("hwy_straight_70", "Highway 70 mph (High Stiction)", "highway", 70.0, 95.0, 45.0, use_memory=False, curve_enabled=False, curv_noise_std=0.000045, sas_noise_deg=0.06),
+  RegimeSpec(
+    "hwy_straight_70", "Highway 70 mph (High Stiction)", "highway", 70.0, 95.0, 45.0,
+    use_memory=False, curve_enabled=False, curv_noise_std=0.000045, sas_noise_deg=0.06,
+    curv_wander_std=0.00008, curv_wander_tau_s=1.3, realistic_horizon_noise=True,
+    horizon_noise_std=0.00020, init_lat_delay_s=0.358, a_ego_noise_std=0.16,
+    hands_off_torque_noise=True, dry_wheel_noise_ms=0.05, imu_z_std=0.013,
+    sas_can_hz=40.0, sas_rate_noise_dps=2.5, steer_limited_ipc_lag=True,
+  ),
   RegimeSpec("commute_twisty_55", "Twisty Commute 55 mph", "twisty", 55.0, 75.0, 95.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07, sas_noise_deg=0.06),
   RegimeSpec("chained_s_curve_50", "Chained S-Curve 50 mph", "s_curve", 50.0, 75.0, 65.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07, sas_noise_deg=0.06),
-  RegimeSpec("low_speed_lkas_32", "Low-Speed LKAS Cliff (25-40 mph)", "side_streets", 35.0, 75.0, 95.0, use_memory=False, slc_enabled=True, curve_enabled=False, sas_noise_deg=0.06),
-  RegimeSpec("twisty_tilted_cold_50", "Twisty Cold + Tilted Mount (50 mph)", "twisty", 50.0, 75.0, 95.0, use_memory=True, curve_enabled=True, curv_noise_std=0.000045, curve_noise_rel=0.07, sas_noise_deg=0.06, roll_bias_rad=0.026, left_gain=0.85, right_gain=0.81),
+  RegimeSpec(
+    "low_speed_lkas_32", "Low-Speed LKAS Cliff (25-40 mph)", "side_streets", 35.0, 75.0, 95.0,
+    use_memory=False, slc_enabled=True, curve_enabled=False, sas_noise_deg=0.06,
+    lkas_clear_kph=58.0, lkas_clear_debounce_s=1.5,
+  ),
+  RegimeSpec(
+    "twisty_tilted_cold_50", "Twisty Cold + Tilted Mount (50 mph)", "twisty", 50.0, 75.0, 95.0,
+    use_memory=True, curve_enabled=True, curv_noise_std=0.000045, curve_noise_rel=0.07,
+    sas_noise_deg=0.06, roll_bias_rad=0.026, left_gain=0.90, right_gain=0.86,
+    steer_delay_s=0.12, curv_wander_std=0.00008, curv_wander_tau_s=1.3,
+    realistic_horizon_noise=True, horizon_noise_std=0.00020, low_torque_gain_scale=0.72,
+    rack_tau_s=0.55, init_lat_delay_s=0.358, init_lat_accel_offset_err=0.025,
+    a_ego_noise_std=0.16, long_decel_scale=0.90,
+    lkas_clear_kph=58.0, lkas_clear_debounce_s=1.5, hands_off_torque_noise=True,
+    dry_wheel_noise_ms=0.05, imu_z_std=0.013, sas_can_hz=40.0,
+    sas_rate_noise_dps=2.5, steer_limited_ipc_lag=True,
+  ),
   RegimeSpec("wet_hydroplane_48", "Wet Road + Hydroplane Puddles (48 mph)", "wet_hydroplane", 48.0, 65.0, 85.0, use_memory=True, curve_enabled=True, curve_noise_rel=0.07, road_mu=0.65, puddle_severity=1.0, sas_noise_deg=0.06),
 )
 
@@ -682,10 +723,44 @@ def run_virtual_cx5_point(
     "freeze_online_autotuners": bool(freeze_online_autotuners),
     "seed": int(seed),
   }
-  if regime.roll_bias_rad != 0.0:
-    world_kwargs["init_lat_accel_offset"] = -9.81 * float(regime.roll_bias_rad)
+  if regime.roll_bias_rad != 0.0 or regime.init_lat_accel_offset_err != 0.0:
+    world_kwargs["init_lat_accel_offset"] = -9.81 * float(regime.roll_bias_rad) + float(regime.init_lat_accel_offset_err)
   if regime.steer_delay_s is not None:
     world_kwargs["steer_delay_s"] = float(regime.steer_delay_s)
+  if regime.rack_tau_s is not None:
+    world_kwargs["rack_tau_s"] = float(regime.rack_tau_s)
+  if regime.curv_wander_std != 0.0:
+    world_kwargs["curv_wander_std"] = float(regime.curv_wander_std)
+    world_kwargs["curv_wander_tau_s"] = float(regime.curv_wander_tau_s)
+  if regime.realistic_horizon_noise:
+    world_kwargs["realistic_horizon_noise"] = True
+    world_kwargs["horizon_noise_std"] = float(regime.horizon_noise_std)
+  if regime.low_torque_gain_scale != 1.0:
+    world_kwargs["low_torque_gain_scale"] = float(regime.low_torque_gain_scale)
+  if regime.init_lat_delay_s is not None:
+    world_kwargs["init_lat_delay_s"] = float(regime.init_lat_delay_s)
+  if regime.a_ego_noise_std != 0.0:
+    world_kwargs["a_ego_noise_std"] = float(regime.a_ego_noise_std)
+  if regime.long_decel_scale != 1.0:
+    world_kwargs["long_decel_scale"] = float(regime.long_decel_scale)
+  if regime.lkas_clear_kph != 52.0:
+    world_kwargs["lkas_clear_kph"] = float(regime.lkas_clear_kph)
+  if regime.lkas_clear_debounce_s != 0.0:
+    world_kwargs["lkas_clear_debounce_s"] = float(regime.lkas_clear_debounce_s)
+  if regime.hands_off_torque_noise:
+    world_kwargs["hands_off_torque_noise"] = True
+  if regime.dry_wheel_noise_ms != 0.0:
+    world_kwargs["dry_wheel_noise_ms"] = float(regime.dry_wheel_noise_ms)
+  if regime.imu_z_std != 0.005:
+    world_kwargs["imu_z_std"] = float(regime.imu_z_std)
+  if regime.sas_can_hz != 100.0:
+    world_kwargs["sas_can_hz"] = float(regime.sas_can_hz)
+  if regime.sas_rate_noise_dps != 0.0:
+    world_kwargs["sas_rate_noise_dps"] = float(regime.sas_rate_noise_dps)
+  if regime.steer_limited_ipc_lag:
+    world_kwargs["steer_limited_ipc_lag"] = True
+  if base_settings is None or "AlwaysOnLateral" not in (getattr(base_settings, "params", None) or {}):
+    world_kwargs["aol"] = True
   if base_plant is not None:
     world_kwargs["rlog_plant"] = base_plant
   if base_settings is not None:
@@ -730,6 +805,36 @@ def run_virtual_cx5_point(
   if param_overrides:
     world_kwargs["param_overrides"] = param_overrides
 
+  # Guard optional Wave-1/2/3 kwargs against older StarPilot checkouts
+  _optional_world_kwargs = (
+    "curv_wander_std",
+    "curv_wander_tau_s",
+    "realistic_horizon_noise",
+    "horizon_noise_std",
+    "low_torque_gain_scale",
+    "init_lat_delay_s",
+    "a_ego_noise_std",
+    "long_decel_scale",
+    "long_delay_s",
+    "long_tau_s",
+    "lkas_clear_kph",
+    "lkas_clear_debounce_s",
+    "hands_off_torque_noise",
+    "dry_wheel_noise_ms",
+    "imu_z_std",
+    "imu_yaw_noise_std",
+    "extrinsics_rpy",
+    "sas_can_hz",
+    "sas_rate_noise_dps",
+    "steer_limited_ipc_lag",
+    "init_learned_alpha",
+  )
+  _init_params = inspect.signature(VirtualCX5World.__init__).parameters
+  if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _init_params.values()):
+    for _kw in _optional_world_kwargs:
+      if _kw not in _init_params:
+        world_kwargs.pop(_kw, None)
+
   acc = DriveMetricsAccumulator(dt_nominal=0.01)
 
   def _on_tick(tick: Mapping[str, Any]) -> None:
@@ -746,7 +851,6 @@ def run_virtual_cx5_point(
     params.put_bool("SoftwareCruiseE2E", True, block=True)
     params.put_bool("CurveSpeedController", bool(regime.curve_enabled), block=True)
     params.put_bool("TiCurveOn", bool(regime.curve_enabled), block=True)
-    params.put_bool("AlwaysOnLateral", True, block=True)
 
     with ExitStack() as stack:
       for mod_name, attr_name, fval in const_patches:
@@ -768,6 +872,8 @@ def run_virtual_cx5_point(
     "exit_opposing_p_ticks": int(scorecard.exit_opposing_p_ticks),
     "running_wide_alerts": int(scorecard.running_wide_alerts),
     "max_curve_apex_overspeed_mph": round(float(scorecard.max_curve_apex_overspeed_mph), 2),
+    "panda_tx_violations": int(getattr(scorecard, "panda_tx_violations", 0) or 0),
+    "steer_limited_pct": round(float(getattr(scorecard, "steer_limited_pct", 0.0) or 0.0), 3),
   }
   return cm
 
