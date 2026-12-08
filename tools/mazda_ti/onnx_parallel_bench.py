@@ -901,6 +901,11 @@ def run_stretch(
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
       params = Params(tmpdir)
       empty_mem = track.to_curve_memory(npass=0)
+      pruned_ctrl = bool(cfg.get("pruned_control", False))
+      pruned_cfg = None
+      if pruned_ctrl and cfg.get("pruned_config"):
+        from openpilot.selfdrive.controls.lib.mazda_ti_pruned_control import PrunedControlConfig
+        pruned_cfg = PrunedControlConfig(**dict(cfg["pruned_config"]))
       world = VirtualCX5World(
         track,
         params,
@@ -925,6 +930,8 @@ def run_stretch(
         angle_offset_deg_true=0.0,
         init_steer_ratio=19.4,
         init_angle_offset_deg=0.0,
+        pruned_control=pruned_ctrl,
+        pruned_config=pruned_cfg,
         tick_observer=cc.add,
       )
       if cfg.get("init_lr") is not None:
@@ -1525,6 +1532,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
   ap.add_argument("--out-dir", default="/out", help="Output directory (default: /out).")
   ap.add_argument("--out-name", default=None, help="Output filename for single-model runs (or stem for multi-model).")
   ap.add_argument("--out-prefix", default=None, help="Output filename prefix (<out-prefix><model>.json).")
+  ap.add_argument("--pruned-control", action="store_true", help="Enable Tier B2+B3 MazdaTiPrunedController in VirtualCX5World.")
+  ap.add_argument("--pruned-config-json", default=None, help="Optional JSON dict of PrunedControlConfig field overrides.")
 
   # GPU watchdog threshold overrides
   wg = ap.add_argument_group("GPU Watchdog Thresholds")
@@ -1583,6 +1592,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
   models = parse_models_arg(args.model, args.models)
   road_ids = parse_road_ids(args.roads)
   cfgs = select_configs(bool(args.only_live), args.configs)
+  if bool(getattr(args, "pruned_control", False)):
+    pcfg_ov = json.loads(args.pruned_config_json) if getattr(args, "pruned_config_json", None) else None
+    cfgs = [{**c, "pruned_control": True, **({"pruned_config": pcfg_ov} if pcfg_ov else {})} for c in cfgs]
 
   default_workers = 6 if args.provider == "cuda" else 4
   max_workers = int(args.max_workers) if args.max_workers is not None else default_workers
