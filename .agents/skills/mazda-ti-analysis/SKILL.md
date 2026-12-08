@@ -6,8 +6,9 @@ description: >-
   happens if a setting is changed (what-if / sensitivity / 2D interactions / workbench), investigates
   lateral control, online EPS stiction/FC_RATIO autotuning, curve slowing, road memory, software
   cruise/SLC/E2E, or wet-road/hydroplaning traction control, runs VirtualCX5World / Docker preflight,
-  deploys to Comma 3X, validates sim-to-real or ti_ab A/B drive logs, analyzes rlogs/qlogs, or checks
-  project terminology, sign conventions, or fixed-motion replay audits.
+  deploys to Comma 3X, validates sim-to-real or ti_ab A/B drive logs, analyzes rlogs/qlogs, designs
+  or modifies Comma 3X UI / test panel / HUD / sidebar layouts, or checks project terminology, sign
+  conventions, or fixed-motion replay audits.
 ---
 
 # Mazda CX-5 TI Skill Hub
@@ -22,6 +23,8 @@ Establish current repo state (`git status`, `HEAD`, active driving model, and ta
   → [STARPILOT_WORKFLOW.md](STARPILOT_WORKFLOW.md)
 - **Parameter relationship graph, 2D sensitivity/interaction workbench, wet-road/hydroplaning couplings & sim-to-real / `ti_ab` A/B validation** (read whenever tuning parameters, answering knob interdependency or what-if questions, checking autotuner pushback, investigating wet-road traction/whip couplings, or validating `VirtualCX5World` against real rlogs):
   → [PARAM_GRAPH.md](PARAM_GRAPH.md)
+- **Comma 3X display ergonomics, typography floors & on-car UI design** (read before designing or modifying any StarPilot / Mazda TI screen, test panel, sidebar card, or HUD element):
+  → [UI_ERGONOMICS.md](UI_ERGONOMICS.md)
 - **Historical fixed-motion replay harness, batch/canary qualification & `tools/mazda_ti` diagnostic audits** (read when running `tools/mazda_ti` replay, sampling sensitivity, `audit_diagnostics`, `verify_replay`, or FrogPilot/MoreTore corpus comparisons):
   → [REPLAY_HARNESS.md](REPLAY_HARNESS.md)
 
