@@ -127,3 +127,32 @@ Following independent read-only audits by Codex Astra (`gpt-6.2-astra`) and Clau
   - `dry_fof223_seg11_13` scores **`73.3%`** (`status=scored`) with LSB-corrected `sas_noise_deg = 0.0486°` and properly applied `rack_kinetic_frac`.
   - Pairing frozen vs. active Morris trajectories (`n=4`, common random numbers) and routing anomalies through `metric_noise_floor` reduced `autotuner_pushback` flags from **`235` → `21`**.
   - All CLI output paths (`sweep`, `attach`, `validate-*`, `query --format json|md`, `render`) now enforce a hard pre-publication privacy gate and record StarPilot commit + source-file provenance.
+
+---
+
+## 8. Addendum: Phase 1–2b Deploy (`1ee84d7bed`), 95-Min `vfof223` A/B Drive, & Generalization Roadmap (`2026-12-08`)
+
+### Deployed & Verified (`cec2addd80` → `291edd3c0e` → `1ee84d7bed`)
+- **Phase 1 (`cec2addd80`):** Refined `LatControlTorque` constants (`PLANT_KP_DEFAULT = 0.45`, `PLANT_KI = 0.23`, `FF_SMOOTH_SECONDS = 0.066`, `PLANT_PID_DELAY_MAX_S = 0.17`, `UNWIND_I_BLEED_TAU = OPPOSITE_I_BLEED_TAU = 0.14`, `FRICTION_VEL_FADE = 3.5/12.0`, `ADAPTIVE_KP_HI = 0.90`) and switched Comma 3X to `vfof223`.
+- **Phase 2 (`291edd3c0e`, clean revert checkpoint):** Separate `alpha_ti_left` / `alpha_ti_right` in `lateral_plant.py` + atomic cross-drive persistence (`plant_persist.py`, zero hot-path flash I/O) + 20 Hz zero-allocation FF-only curve-entry horizon preview (`HORIZON_PREVIEW_S = 0.40`, `HORIZON_FF_GAIN = 0.50`, winning 3-for-3 on real-ONNX `vfof223`, `fof223`, and `tsf`).
+- **Phase 2b (`1ee84d7bed`, live on Comma 3X, `282 passed, 138 subtests passed`):**
+  - Fixed `35.9%` false `steer_limited_by_safety` freeze (1-frame aligned `prev_cc` vs `CO`, `> 0.03` tolerance in `controlsd.py` & mirrored in `world_runner.py`; always allow `pid.i` unwind/opposite bleed toward zero).
+  - Fixed mount-roll-tilted bank gate in `update_online_alpha` (`abs(roll + lat_accel_offset / 9.81) <= 0.04`) and lowered `ONLINE_ALPHA_MIN` from `0.88 → 0.82` to match measured cold-weather CX-5 high-torque gain (`0.79–0.86`).
+  - Added unwind-gated speed-scheduled `base_kp` (`SteerKP = 0.45` calm `>=65 mph` straight floor, `1.25x` [`0.5625`] below `55 mph` and during curve turn-in/holding, returning to `1.0x` on curve unwinds) based on the 95-min `vfof223` `SteerKP` (`0.45 ↔ 0.60`) A/B speed crossover at `~58 mph`.
+- **Confirmed Rejects (Do Not Re-Test):** `HighwaySmoothingLevel = 7/8` on `vfof223`, curve-exit unwind lead, lowering `unwinding_curve` `|ff_rate|` threshold, curve-gated `TI_STEER_DELTA_UP = 13/14`, raising dry `TI_STEER_DELTA_DOWN` above `15`, replacing `torqued` `latAccelOffsetFiltered` (within `0.008 m/s²` of true straight residual `-0.263 m/s²`), coupling horizon preview time to `0.72 * lat_delay` (`lagd` settled at `0.345 s`), and `UNWIND_RATE_KD` (`0.015` slowed clean curve exits in `test_20`).
+
+### Standing Roadmap — Do Not Forget to Circle Back
+1. **Step 1 — Verify `1ee84d7bed` on Next Real Drive:**
+   - Confirm `steer_limited_by_safety` drops from `35.9%` → `<2%`.
+   - Verify `plant_alpha_learned.json` converges and persists cleanly across ignition cycles (`alpha_ti_left` / `alpha_ti_right` capturing uniform `~3–4%` L/R asymmetry + seasonal gain).
+   - Verify speed-scheduled `Kp` delivers crisp `<58 mph` corners and rock-solid `65+ mph` interstate straights, and measure remaining straight-road stiction (`straightStuck`) now that `pid.i` and `onlineFriction` are no longer frozen 36% of the drive.
+2. **Step 2 — Weather, Wet-Road, & Tire Generalization (Preserving CX-5 Hypertune):**
+   - Freeze `alpha_ti_L/R` whenever `TractionGuard.caution_active` or `paramsd.stiffnessFactor < 0.85` (in addition to `slip_inhibit`).
+   - While `TractionGuard.caution_active` or `stiffnessFactor < 0.85`, reduce curve-slowing lateral accel target by `~20–25%` and soften `HORIZON_FF_GAIN` (`0.50 → 0.25`) + `KP_LOW_SPEED_BOOST` (`1.25 → 1.0`).
+   - Scale `ti_curve_demand` effective curve capacity by bounded learned `alpha_ti_L/R` so corner speeds track tire wear, cold/warm grip, and vehicle strength automatically.
+   - Check Mazda CAN DBC for wiper / ambient-temperature (`<= 2°C`) signals for light proactive `~10%` wet/freezing curve-speed margin before first slip.
+3. **Step 3 — Multi-Mazda TI & Multi-Model Generalization:**
+   - Keep current CX-5 `Q_BP`/`GS_BP` untouched as the `MAZDA_CX5` prior; add mass/ratio-scaled priors keyed by `CP.carFingerprint` (`MAZDA_3`, `MAZDA_6`, `MAZDA_CX9`) and per-fingerprint track width in `traction_guard.py`.
+   - Split `alpha_stock` (`120–280` counts) vs `alpha_ti_L/R` (`320–560` counts) with wider `[0.75, 1.25]` bounds persisted per `carFingerprint`, plus slow straight-road zero-tracking for `STEER_RELATED.STEER_TORQUE` (`BREAKAWAY_TORQUE`).
+   - Extend `OnlineFcRatioLearner` (`ti_curve_plannerd.py`, 5 Hz off control core) to also self-calibrate the short `+0.40 s` horizon preview ratio per driving model (bounded `[0.7, 1.2]`).
+   - Keep the 3-model real-ONNX GPU benchmark (`vfof223` v9, `fof223` v9, `tsf` v16) as a standing regression gate for all future lateral changes.
