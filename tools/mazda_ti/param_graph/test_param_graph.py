@@ -913,6 +913,94 @@ class TestParamGraphSelfVerification(unittest.TestCase):
     self.assertFalse(frames_bad[0][2]["can_ws_fresh"])
     self.assertEqual(frames_bad[0][2]["wheel_speeds"], (0.0, 0.0, 0.0, 0.0))
 
+  def test_14_physical_curve_entry_lag_and_comfort_bands(self):
+    """Verify physical curve_entry_lag_mean, 0.125-0.20 Hz straight hunting band, and ISO 2631 W_d lateral jerk."""
+    def _mk_tick(
+      i: int,
+      *,
+      des_la: float = 0.0,
+      setpoint_la: float | None = None,
+      act_la: float = 0.0,
+      y_err: float = 0.0,
+      steer_angle_deg: float = 0.0,
+    ) -> dict:
+      return {
+        "t_s": i * 0.01,
+        "v_ego": 25.0,
+        "lat_active": True,
+        "steering_pressed": False,
+        "steer_angle_deg": steer_angle_deg,
+        "steer_rate_deg": 0.0,
+        "req_torque": 0.0,
+        "applied_torque": 0.0,
+        "ti_max": 600.0,
+        "des_la": des_la,
+        "setpoint_la": des_la if setpoint_la is None else setpoint_la,
+        "act_la": act_la,
+        "y_err": y_err,
+        "lane_width_m": 3.4,
+        "clearance_m": 1.7 - abs(y_err) - 0.92,
+      }
+
+    # 1. Physical curve_entry_lag_mean reflects |des_la - act_la| even when setpoint_la == des_la
+    ticks_tight = [_mk_tick(i, des_la=1.2, setpoint_la=1.2, act_la=1.0, steer_angle_deg=-4.0) for i in range(150)]
+    ticks_laggy = [_mk_tick(i, des_la=1.2, setpoint_la=1.2, act_la=0.5, steer_angle_deg=-4.0) for i in range(150)]
+    ticks_overshoot = [_mk_tick(i, des_la=1.2, setpoint_la=1.2, act_la=1.3, steer_angle_deg=-4.0) for i in range(150)]
+    m_tight = metrics_from_world_ticks(ticks_tight)["metrics"]
+    m_laggy = metrics_from_world_ticks(ticks_laggy)["metrics"]
+    m_over = metrics_from_world_ticks(ticks_overshoot)["metrics"]
+    self.assertAlmostEqual(m_tight["curve_entry_lag_mean"], 0.2, places=4)
+    self.assertAlmostEqual(m_laggy["curve_entry_lag_mean"], 0.7, places=4)
+    self.assertGreater(m_laggy["curve_entry_lag_mean"], m_tight["curve_entry_lag_mean"])
+    self.assertIsNone(m_over["curve_entry_lag_mean"])
+
+    # 2. straight_hunt_band_y_rms_m detects 0.16 Hz sine wave and rejects 2.0 Hz sine wave (runs >= 10 s)
+    amp_y = 0.20
+    expected_rms_y = amp_y / math.sqrt(2.0)
+    ticks_hunt = [
+      _mk_tick(i, y_err=amp_y * math.sin(2.0 * math.pi * 0.16 * (i * 0.01)))
+      for i in range(2500)  # 25 s contiguous straight run
+    ]
+    ticks_fast = [
+      _mk_tick(i, y_err=amp_y * math.sin(2.0 * math.pi * 2.0 * (i * 0.01)))
+      for i in range(2500)
+    ]
+    ticks_short = [
+      _mk_tick(i, y_err=amp_y * math.sin(2.0 * math.pi * 0.16 * (i * 0.01)))
+      for i in range(500)  # 5 s < 10 s minimum
+    ]
+    m_hunt = metrics_from_world_ticks(ticks_hunt)["metrics"]
+    m_fast = metrics_from_world_ticks(ticks_fast)["metrics"]
+    m_short = metrics_from_world_ticks(ticks_short)["metrics"]
+    self.assertIsNotNone(m_hunt["straight_hunt_band_y_rms_m"])
+    self.assertAlmostEqual(m_hunt["straight_hunt_band_y_rms_m"], expected_rms_y, delta=0.025)
+    self.assertIsNotNone(m_fast["straight_hunt_band_y_rms_m"])
+    self.assertLess(m_fast["straight_hunt_band_y_rms_m"], 0.01)
+    self.assertIsNone(m_short["straight_hunt_band_y_rms_m"])
+
+    # 3. iso_lat_jerk_rms_ms3 detects 1.0 Hz lateral jerk cleanly and rejects steady/out-of-band signals
+    amp_la = 0.50
+    ticks_1hz = [
+      _mk_tick(i, act_la=amp_la * math.sin(2.0 * math.pi * 1.0 * (i * 0.01)))
+      for i in range(1000)  # 10 s
+    ]
+    ticks_const = [_mk_tick(i, act_la=1.0) for i in range(1000)]
+    ticks_slow = [
+      _mk_tick(i, act_la=amp_la * math.sin(2.0 * math.pi * 0.05 * (i * 0.01)))
+      for i in range(1000)
+    ]
+    m_1hz = metrics_from_world_ticks(ticks_1hz)["metrics"]
+    m_const = metrics_from_world_ticks(ticks_const)["metrics"]
+    m_slow = metrics_from_world_ticks(ticks_slow)["metrics"]
+    self.assertIsNotNone(m_1hz["iso_lat_jerk_rms_ms3"])
+    # True 1 Hz jerk RMS = 2*pi*1.0*0.5/sqrt(2) = 2.221 m/s^3; after tau=0.15 s LPF (~0.728) & 20 Hz central diff (~0.984) -> ~1.59 m/s^3
+    self.assertGreater(m_1hz["iso_lat_jerk_rms_ms3"], 1.2)
+    self.assertLess(m_1hz["iso_lat_jerk_rms_ms3"], 2.0)
+    self.assertIsNotNone(m_const["iso_lat_jerk_rms_ms3"])
+    self.assertLess(m_const["iso_lat_jerk_rms_ms3"], 1e-4)
+    self.assertIsNotNone(m_slow["iso_lat_jerk_rms_ms3"])
+    self.assertLess(m_slow["iso_lat_jerk_rms_ms3"], 0.05)
+
 
 if __name__ == "__main__":
   unittest.main()

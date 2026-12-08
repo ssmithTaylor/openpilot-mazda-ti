@@ -42,6 +42,8 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
              "Standard deviation of lateral offset on straights (>=40 mph, |angle|<3.5 deg)."),
   MetricSpec("straight_y_p95_p05_m", "Straight Lane P95-P05", "straight", "m", "lower_is_better",
              "90% corridor width on straights (>=40 mph, |angle|<3.5 deg)."),
+  MetricSpec("straight_hunt_band_y_rms_m", "Straight Hunt-Band Y RMS", "straight", "m", "lower_is_better",
+             "Straight-road lane-center y_err RMS in the 0.125-0.20 Hz (5-8 s) slow hunting band (runs >=10 s)."),
   MetricSpec("straight_steer_rate_rms", "Straight Steer Rate RMS", "straight", "deg/s", "lower_is_better",
              "RMS steering-wheel rate on straights; rises with wobble or chatter."),
   MetricSpec("straight_stuck_pct", "Straight Stuck %", "straight", "%", "lower_is_better",
@@ -61,9 +63,11 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
   MetricSpec("curve_min_clearance_m", "Curve Min Clearance", "curve", "m", "higher_is_better",
              "Minimum estimated lane-edge clearance during curves (|des_la|>=0.6 m/s^2)."),
   MetricSpec("curve_entry_lag_mean", "Curve Entry Lag", "curve", "m/s^2", "lower_is_better",
-             "Mean |des_la - setpoint_la| in loaded curves (|des_la|>=0.8 m/s^2)."),
+             "Mean physical curve-entry tracking lag |des_la - act_la| during turn-in (|des_la|>=0.40, |des_la|>|act_la|)."),
   MetricSpec("curve_track_rmse", "Curve Tracking RMSE", "curve", "m/s^2", "lower_is_better",
              "RMSE of (setpoint_la - act_la) in loaded curves (|des_la|>=0.6 m/s^2)."),
+  MetricSpec("iso_lat_jerk_rms_ms3", "ISO W_d Lat Jerk RMS", "curve", "m/s^3", "lower_is_better",
+             "ISO 2631 W_d (0.5-2.0 Hz) body lateral jerk RMS from tau=0.15 s smoothed act_la (20 Hz central diff)."),
   MetricSpec("curve_exit_opposing_p_pct", "Curve Exit Opposing P %", "curve", "%", "lower_is_better",
              "Percent of post-curve exit ticks where P pushes back into the prior bend (exit hang)."),
   MetricSpec("curve_i_peak_abs", "Peak |PID.I|", "curve", "m/s^2", "lower_is_better",
@@ -111,6 +115,7 @@ METRIC_BY_ID: dict[str, MetricSpec] = {m.id: m for m in METRIC_SPECS}
 METRIC_NOISE_FLOORS: dict[str, float] = {
   "straight_y_sd_m": 0.015,
   "straight_y_p95_p05_m": 0.04,
+  "straight_hunt_band_y_rms_m": 0.01,
   "straight_steer_rate_rms": 0.08,
   "straight_stuck_pct": 1.5,
   "straight_chatter_rev_s": 0.05,
@@ -122,6 +127,7 @@ METRIC_NOISE_FLOORS: dict[str, float] = {
   "curve_min_clearance_m": 0.03,
   "curve_entry_lag_mean": 0.02,
   "curve_track_rmse": 0.02,
+  "iso_lat_jerk_rms_ms3": 0.05,
   "curve_exit_opposing_p_pct": 0.5,
   "curve_i_peak_abs": 0.02,
   "active_saturated_pct": 0.5,
@@ -213,6 +219,66 @@ def _safe_rms(arr: list[float]) -> float | None:
   return round(float(np.sqrt(np.mean(a * a))), 5)
 
 
+def _band_rms_rfft(
+  runs: Iterable[tuple[np.ndarray, float]],
+  f_lo: float,
+  f_hi: float,
+  *,
+  min_dur_s: float,
+) -> float | None:
+  """Duration-weighted band-limited RMS over contiguous runs via Hann-windowed numpy rfft (exact Parseval)."""
+  weighted_ms = 0.0
+  total_dur = 0.0
+  for arr, dur_s in runs:
+    n = int(arr.size)
+    if n < 8 or not math.isfinite(dur_s) or dur_s < (min_dur_s - 1e-6):
+      continue
+    dt = dur_s / float(n)
+    if dt <= 0.0 or not math.isfinite(dt):
+      continue
+    x = arr - float(np.mean(arr))
+    w = np.hanning(n)
+    w2_sum = float(np.dot(w, w))
+    if w2_sum <= 1e-12:
+      continue
+    xw = x * w
+    # Zero-pad so frequency spacing df <= 0.01 Hz while preserving exact Parseval normalization
+    target_n = max(n, int(math.ceil(1.0 / max(0.01 * dt, 1e-6))))
+    n_fft = 1 << (target_n - 1).bit_length()
+    spec = np.fft.rfft(xw, n=n_fft)
+    freqs = np.fft.rfftfreq(n_fft, d=dt)
+    pwr = (spec.real * spec.real) + (spec.imag * spec.imag)
+    weights = np.full(pwr.size, 2.0, dtype=np.float64)
+    weights[0] = 1.0
+    if n_fft % 2 == 0 and weights.size > 1:
+      weights[-1] = 1.0
+    mask = (freqs >= (f_lo - 1e-12)) & (freqs <= (f_hi + 1e-12))
+    if not np.any(mask):
+      continue
+    band_ms = float(np.sum(weights[mask] * pwr[mask])) / (float(n_fft) * w2_sum)
+    weighted_ms += dur_s * max(0.0, band_ms)
+    total_dur += dur_s
+  if total_dur <= 0.0:
+    return None
+  return round(float(math.sqrt(max(0.0, weighted_ms / total_dur))), 5)
+
+
+def _central_diff_jerk_run(samples: list[tuple[float, float]]) -> tuple[np.ndarray, float] | None:
+  """Compute 20 Hz central-difference lateral jerk array & effective duration from `(t_s, la_filt)` samples."""
+  m = len(samples)
+  if m < 5:
+    return None
+  span_s = float(samples[-1][0] - samples[0][0])
+  if not math.isfinite(span_s) or span_s <= 0.0:
+    return None
+  jerks = np.empty(m - 2, dtype=np.float64)
+  for i in range(1, m - 1):
+    dt2 = float(samples[i + 1][0] - samples[i - 1][0])
+    jerks[i - 1] = ((float(samples[i + 1][1]) - float(samples[i - 1][1])) / dt2) if dt2 > 1e-6 else 0.0
+  dt_avg = span_s / float(m - 1)
+  return (jerks, float(m - 2) * dt_avg)
+
+
 class DriveMetricsAccumulator:
   """Single source-of-truth metric engine shared across VirtualCX5World and rlog streams."""
 
@@ -242,11 +308,21 @@ class DriveMetricsAccumulator:
     self.straight_dur_s = 0.0
     self.straight_stuck_ticks = 0
     self.straight_y: list[float] = []
+    self._cur_str_y: list[float] = []
+    self._cur_str_dur_s: float = 0.0
+    self.straight_y_runs: list[tuple[np.ndarray, float]] = []
     self.straight_sr: list[float] = []
     self.straight_cmd_steps: list[float] = []
     self.straight_reversals = 0
     self._prev_str_cmd: float | None = None
     self._prev_str_dcmd_sign = 0
+
+    # ISO 2631 W_d (0.5-2.0 Hz) lateral jerk accumulators (tau=0.15 s LPF + 20 Hz central diff)
+    self._iso_la_filt: float | None = None
+    self._iso_t_s: float = 0.0
+    self._iso_elapsed_s: float = 0.0
+    self._cur_iso_samples: list[tuple[float, float]] = []
+    self.iso_jerk_runs: list[tuple[np.ndarray, float]] = []
 
     # Breakaway stiction accumulators
     self._stuck_dwell_s = 0.0
@@ -274,8 +350,25 @@ class DriveMetricsAccumulator:
     self.abs_des_la_active: list[float] = []
     self.lane_widths: list[float] = []
 
+  def _flush_straight_y_run(self) -> None:
+    if self._cur_str_dur_s >= (10.0 - 1e-6) and len(self._cur_str_y) >= 20:
+      self.straight_y_runs.append((np.asarray(self._cur_str_y, dtype=np.float64), float(self._cur_str_dur_s)))
+    self._cur_str_y.clear()
+    self._cur_str_dur_s = 0.0
+
+  def _flush_iso_run(self) -> None:
+    run = _central_diff_jerk_run(self._cur_iso_samples)
+    if run is not None and run[1] >= (2.0 - 1e-6):
+      self.iso_jerk_runs.append(run)
+    self._cur_iso_samples.clear()
+    self._iso_la_filt = None
+    self._iso_t_s = 0.0
+    self._iso_elapsed_s = 0.0
+
   def reset_temporal_state(self) -> None:
     """Reset temporal differentiators and dwell/window timers without clearing accumulated stats."""
+    self._flush_straight_y_run()
+    self._flush_iso_run()
     self._prev_str_cmd = None
     self._prev_str_dcmd_sign = 0
     self._stuck_dwell_s = 0.0
@@ -367,6 +460,25 @@ class DriveMetricsAccumulator:
     else:
       self._stuck_dwell_s = 0.0
 
+    # ISO 2631 W_d (0.5-2.0 Hz) body lateral jerk stream (tau=0.15 s smoothed act_la, 20 Hz central diff)
+    if f.steering_pressed or not math.isfinite(f.act_la):
+      self._flush_iso_run()
+    else:
+      act_la_val = float(f.act_la)
+      if self._iso_la_filt is None:
+        self._iso_la_filt = act_la_val
+        self._iso_t_s = 0.0
+        self._iso_elapsed_s = 0.0
+        self._cur_iso_samples = [(0.0, act_la_val)]
+      else:
+        alpha_iso = 1.0 - math.exp(-dt / 0.15)
+        self._iso_la_filt += alpha_iso * (act_la_val - self._iso_la_filt)
+        self._iso_t_s += dt
+        self._iso_elapsed_s += dt
+        if self._iso_elapsed_s >= (0.05 - 1e-6):
+          self._cur_iso_samples.append((self._iso_t_s, self._iso_la_filt))
+          self._iso_elapsed_s = 0.0
+
     # Straight-road window (>= 40 mph, |angle| < 3.5 deg, not pressed)
     if not f.steering_pressed and f.v_ego >= 18.0 and abs(f.steer_angle_deg) < 3.5:
       self.straight_ticks += 1
@@ -376,6 +488,10 @@ class DriveMetricsAccumulator:
         self.straight_stuck_ticks += 1
       if f.y_err is not None and math.isfinite(f.y_err):
         self.straight_y.append(float(f.y_err))
+        self._cur_str_y.append(float(f.y_err))
+        self._cur_str_dur_s += dt
+      else:
+        self._flush_straight_y_run()
       if self._prev_str_cmd is not None:
         dcmd = float(f.applied_torque) - self._prev_str_cmd
         self.straight_cmd_steps.append(dcmd * max(f.ti_max, 1.0))
@@ -386,6 +502,7 @@ class DriveMetricsAccumulator:
           self._prev_str_dcmd_sign = sgn
       self._prev_str_cmd = float(f.applied_torque)
     else:
+      self._flush_straight_y_run()
       self._prev_str_cmd = None
       self._prev_str_dcmd_sign = 0
 
@@ -399,6 +516,16 @@ class DriveMetricsAccumulator:
       if clr is not None and math.isfinite(clr):
         self.curve_clearances.append(float(clr))
 
+    # Physical curve-entry tracking lag: |des_la - act_la| during turn-in (|des_la| >= 0.40 and |des_la| > |act_la|)
+    if (
+      not f.steering_pressed
+      and math.isfinite(f.des_la)
+      and math.isfinite(f.act_la)
+      and abs(f.des_la) >= 0.40
+      and abs(f.des_la) > abs(f.act_la)
+    ):
+      self.curve_entry_lags.append(abs(float(f.des_la) - float(f.act_la)))
+
     if f.steering_pressed:
       if abs(f.des_la) >= 0.8:
         self._last_curve_dir = 0
@@ -409,7 +536,6 @@ class DriveMetricsAccumulator:
         if self._exit_timer_s > 2.5 + 1e-6:
           self._last_curve_dir = 0
     elif abs(f.des_la) >= 0.8:
-      self.curve_entry_lags.append(abs(float(f.des_la) - float(f.setpoint_la)))
       self._last_curve_dir = 1 if f.des_la > 0.0 else -1
       self._last_curve_t = float(f.t_s)
       self._exit_timer_s = 0.0
@@ -438,9 +564,18 @@ class DriveMetricsAccumulator:
     str_dur_s = max(self.straight_dur_s, 1e-6)
 
     y_arr = np.asarray(self.straight_y, dtype=np.float64) if self.straight_y else np.array([], dtype=np.float64)
+    str_runs = list(self.straight_y_runs)
+    if self._cur_str_dur_s >= (10.0 - 1e-6) and len(self._cur_str_y) >= 20:
+      str_runs.append((np.asarray(self._cur_str_y, dtype=np.float64), float(self._cur_str_dur_s)))
+    iso_runs = list(self.iso_jerk_runs)
+    cur_iso = _central_diff_jerk_run(self._cur_iso_samples)
+    if cur_iso is not None and cur_iso[1] >= (2.0 - 1e-6):
+      iso_runs.append(cur_iso)
+
     metrics: dict[str, float | None] = {
       "straight_y_sd_m": round(float(np.std(y_arr)), 5) if y_arr.size >= 10 else None,
       "straight_y_p95_p05_m": round(float(np.percentile(y_arr, 95) - np.percentile(y_arr, 5)), 5) if y_arr.size >= 10 else None,
+      "straight_hunt_band_y_rms_m": _band_rms_rfft(str_runs, 0.125, 0.20, min_dur_s=10.0),
       "straight_steer_rate_rms": _safe_rms(self.straight_sr) if self.straight_ticks >= 10 else None,
       "straight_stuck_pct": round(100.0 * self.straight_stuck_ticks / n_str, 4) if self.straight_ticks >= 10 else None,
       "straight_chatter_rev_s": round(float(self.straight_reversals) / str_dur_s, 5) if self.straight_ticks >= 10 else None,
@@ -452,6 +587,7 @@ class DriveMetricsAccumulator:
       "curve_min_clearance_m": round(float(min(self.curve_clearances)), 5) if self.curve_clearances else None,
       "curve_entry_lag_mean": round(float(np.mean(self.curve_entry_lags)), 5) if self.curve_entry_lags else None,
       "curve_track_rmse": _safe_rms(self.curve_track_errs) if self.curve_track_errs else None,
+      "iso_lat_jerk_rms_ms3": _band_rms_rfft(iso_runs, 0.5, 2.0, min_dur_s=2.0),
       "curve_exit_opposing_p_pct": (
         round(100.0 * self.exit_opposing_p_ticks / self.exit_window_ticks, 4)
         if self.exit_window_ticks >= 10 else 0.0
