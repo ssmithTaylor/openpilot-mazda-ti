@@ -906,6 +906,11 @@ def run_stretch(
       if pruned_ctrl and cfg.get("pruned_config"):
         from openpilot.selfdrive.controls.lib.mazda_ti_pruned_control import PrunedControlConfig
         pruned_cfg = PrunedControlConfig(**dict(cfg["pruned_config"]))
+      sp_preview = bool(cfg.get("upstream_spatial_preview", False))
+      sp_cfg = None
+      if sp_preview and cfg.get("spatial_preview_config"):
+        from openpilot.selfdrive.controls.lib.spatial_preview import SpatialPreviewConfig
+        sp_cfg = SpatialPreviewConfig(**dict(cfg["spatial_preview_config"]))
       world = VirtualCX5World(
         track,
         params,
@@ -932,6 +937,8 @@ def run_stretch(
         init_angle_offset_deg=0.0,
         pruned_control=pruned_ctrl,
         pruned_config=pruned_cfg,
+        upstream_spatial_preview=sp_preview,
+        spatial_preview_config=sp_cfg,
         tick_observer=cc.add,
       )
       if cfg.get("init_lr") is not None:
@@ -1534,6 +1541,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
   ap.add_argument("--out-prefix", default=None, help="Output filename prefix (<out-prefix><model>.json).")
   ap.add_argument("--pruned-control", action="store_true", help="Enable Tier B2+B3 MazdaTiPrunedController in VirtualCX5World.")
   ap.add_argument("--pruned-config-json", default=None, help="Optional JSON dict of PrunedControlConfig field overrides.")
+  ap.add_argument("--upstream-spatial-preview", action="store_true", help="Enable Tier C1 20 Hz upstream spatial preview.")
+  ap.add_argument("--spatial-preview-config-json", default=None, help="Optional JSON dict of SpatialPreviewConfig overrides.")
 
   # GPU watchdog threshold overrides
   wg = ap.add_argument_group("GPU Watchdog Thresholds")
@@ -1595,6 +1604,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
   if bool(getattr(args, "pruned_control", False)):
     pcfg_ov = json.loads(args.pruned_config_json) if getattr(args, "pruned_config_json", None) else None
     cfgs = [{**c, "pruned_control": True, **({"pruned_config": pcfg_ov} if pcfg_ov else {})} for c in cfgs]
+  if bool(getattr(args, "upstream_spatial_preview", False)):
+    sp_ov = json.loads(args.spatial_preview_config_json) if getattr(args, "spatial_preview_config_json", None) else None
+    cfgs = [{**c, "upstream_spatial_preview": True, **({"spatial_preview_config": sp_ov} if sp_ov else {})} for c in cfgs]
 
   default_workers = 6 if args.provider == "cuda" else 4
   max_workers = int(args.max_workers) if args.max_workers is not None else default_workers
