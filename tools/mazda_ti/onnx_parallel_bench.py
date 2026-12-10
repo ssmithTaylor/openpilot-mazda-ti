@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import gc
 import json
 import math
@@ -36,6 +37,21 @@ from typing import Any, Callable, Iterable, Sequence
 
 DEFAULT_MODELS: tuple[str, ...] = ("vfof223", "fof223", "tsf")
 
+BENCH_PLANT_PROFILE: dict[str, Any] = {
+  "steer_kp": 0.45,
+  "rack_tau_s": 0.55,
+  "steer_delay_s": 0.15,
+  "rack_stiction_counts": 65.0,
+  "sas_noise_deg": 0.05,
+  "sas_quantize": True,
+  "left_gain": 0.96,
+  "right_gain": 0.88,
+  "align_bias_la": 0.0,
+  "bank_assist_frac": 0.80,
+  "steer_ratio_true": 19.4,
+  "angle_offset_deg_true": 0.0,
+}
+
 SELECTED_ROAD_IDS: list[str] = [
   "road-0037",
   "road-0100",
@@ -46,8 +62,8 @@ SELECTED_ROAD_IDS: list[str] = [
 ]
 
 LIVE_CONFIGS: list[dict[str, Any]] = [
-  {"id": "PHASE2B_COLD", "init_lr": None},
-  {"id": "PHASE2B_WARM", "init_lr": (0.96, 0.88)},
+  {"id": "PHASE2B_COLD", "init_lr": None, "pruned_control": True},
+  {"id": "PHASE2B_WARM", "init_lr": (0.96, 0.88), "pruned_control": True},
 ]
 
 PHASE3_CONFIGS: list[dict[str, Any]] = [
@@ -712,6 +728,93 @@ def resolve_output_paths(
 # Lazy Container Runtime & Single-Stretch Runner (executes inside worker)
 # ---------------------------------------------------------------------------
 
+def _detect_git_sha(repo_path: Path) -> str:
+  """Read HEAD commit SHA from ``repo_path`` without raising if git is unavailable."""
+  try:
+    if not repo_path.exists():
+      return "unknown"
+    proc = subprocess.run(
+      ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+      capture_output=True,
+      text=True,
+      timeout=3.0,
+      check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+      return proc.stdout.strip()
+  except Exception:
+    pass
+  return "unknown"
+
+
+def build_provenance_meta(
+  *,
+  model_id: str,
+  models: Sequence[str],
+  provider: str,
+  pruned_control: bool,
+  starpilot_sha: str | None = None,
+  git_sha: str | None = None,
+  timestamp: str | None = None,
+  plant_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+  """Build a fail-closed ``_meta`` provenance block compatible with ``onnx_regression_gate.py``."""
+  sp_sha = starpilot_sha if starpilot_sha is not None else _detect_git_sha(Path("/starpilot"))
+  repo_sha = git_sha if git_sha is not None else _detect_git_sha(Path(__file__).resolve().parents[2])
+  if sp_sha == "unknown" and repo_sha != "unknown":
+    sp_sha = repo_sha
+  if repo_sha == "unknown" and sp_sha != "unknown":
+    repo_sha = sp_sha
+  ts = timestamp if timestamp is not None else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+  return {
+    "schema_version": 1,
+    "model": str(model_id),
+    "models": [str(m) for m in models],
+    "pruned_control": bool(pruned_control),
+    "starpilot_sha": str(sp_sha),
+    "git_sha": str(repo_sha),
+    "provider": str(provider),
+    "timestamp": str(ts),
+    "scorer": "tools.mazda_ti.run_bench_v2",
+    "plant_profile": dict(plant_profile if plant_profile is not None else BENCH_PLANT_PROFILE),
+  }
+
+
+def _extract_required_card_telemetry(card: Any, car: Any, row_metrics: dict[str, Any]) -> dict[str, Any]:
+  """Fail-closed extraction of required scorecard & cruise-tap telemetry (zero silent fallbacks)."""
+  if not hasattr(card, "ff_opposing_p_on_unwind_ticks") or card.ff_opposing_p_on_unwind_ticks is None:
+    raise RuntimeError("DriveScorecard missing required attribute 'ff_opposing_p_on_unwind_ticks'")
+  ff_opp = int(card.ff_opposing_p_on_unwind_ticks)
+  if ff_opp < 0:
+    raise RuntimeError(f"DriveScorecard.ff_opposing_p_on_unwind_ticks must be >= 0, got {ff_opp}")
+
+  if not hasattr(card, "max_abs_ff_hor_on_unwind") or card.max_abs_ff_hor_on_unwind is None:
+    raise RuntimeError("DriveScorecard missing required attribute 'max_abs_ff_hor_on_unwind'")
+  max_ff = float(card.max_abs_ff_hor_on_unwind)
+  if not math.isfinite(max_ff) or max_ff < 0.0:
+    raise RuntimeError(f"DriveScorecard.max_abs_ff_hor_on_unwind must be finite >= 0, got {max_ff!r}")
+
+  out: dict[str, Any] = {
+    "ff_opposing_p_on_unwind_ticks": ff_opp,
+    "max_abs_ff_hor_on_unwind": round(max_ff, 4),
+  }
+  if "n_set_plus_taps" not in row_metrics or "n_set_minus_taps" not in row_metrics:
+    if not hasattr(car, "can_tap_events") or car.can_tap_events is None:
+      raise RuntimeError("Virtual car missing required attribute 'can_tap_events'")
+    taps = list(car.can_tap_events)
+    if "n_set_plus_taps" not in row_metrics:
+      out["n_set_plus_taps"] = sum(
+        1 for ev in taps
+        if (int(ev[1]) if isinstance(ev, (tuple, list)) else int(getattr(ev, "direction", getattr(ev, "dir", 0)))) > 0
+      )
+    if "n_set_minus_taps" not in row_metrics:
+      out["n_set_minus_taps"] = sum(
+        1 for ev in taps
+        if (int(ev[1]) if isinstance(ev, (tuple, list)) else int(getattr(ev, "direction", getattr(ev, "dir", 0)))) < 0
+      )
+  return out
+
+
 def _init_runtime_env() -> dict[str, Any]:
   """Lazily wire StarPilot + MuJoCo EGL + ONNX Runtime inside a worker process."""
   os.environ.setdefault("MUJOCO_GL", "egl")
@@ -729,7 +832,9 @@ def _init_runtime_env() -> dict[str, Any]:
     _sp.setproctitle = lambda _x: None  # type: ignore[attr-defined]
     sys.modules["setproctitle"] = _sp
 
+  _this_dir = str(Path(__file__).resolve().parent)
   for _p in reversed([
+    _this_dir,
     "/starpilot/openpilot/starpilot/mazda_ti/preflight/shim_py",
     "/starpilot",
     "/starpilot/opendbc_repo",
@@ -737,7 +842,6 @@ def _init_runtime_env() -> dict[str, Any]:
     "/starpilot/rednose_repo",
     "/data/sim-fidelity-20261129/wt",
     "/data/starpilot-model-bench",
-    "/data/starpilot-model-bench/v2_comfort",
   ]):
     if _p not in sys.path:
       sys.path.insert(0, _p)
@@ -761,14 +865,25 @@ def _init_runtime_env() -> dict[str, Any]:
     facsimile_road_to_track,
   )
   from openpilot.starpilot.mazda_ti.preflight.world_runner import VirtualCX5World
-  from run_bench_v2 import (
-    BENCH_DIR,
-    DAY_STRETCHES,
-    MANIFEST_PATH,
-    SQLITE_PATH,
-    StarPilotFacsimileVisionProvider,
-    _compute_drive_metrics,
-  )
+  # Always resolve the committed in-repo vendored scorer (`tools/mazda_ti/run_bench_v2.py`)
+  try:
+    from tools.mazda_ti.run_bench_v2 import (
+      BENCH_DIR,
+      DAY_STRETCHES,
+      MANIFEST_PATH,
+      SQLITE_PATH,
+      StarPilotFacsimileVisionProvider,
+      _compute_drive_metrics,
+    )
+  except ImportError:
+    from run_bench_v2 import (  # type: ignore[no-redef]
+      BENCH_DIR,
+      DAY_STRETCHES,
+      MANIFEST_PATH,
+      SQLITE_PATH,
+      StarPilotFacsimileVisionProvider,
+      _compute_drive_metrics,
+    )
 
   return {
     "np": np,
@@ -901,7 +1016,7 @@ def run_stretch(
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
       params = Params(tmpdir)
       empty_mem = track.to_curve_memory(npass=0)
-      pruned_ctrl = bool(cfg.get("pruned_control", False))
+      pruned_ctrl = bool(cfg.get("pruned_control", True))
       pruned_cfg = None
       if pruned_ctrl and cfg.get("pruned_config"):
         from openpilot.selfdrive.controls.lib.mazda_ti_pruned_control import PrunedControlConfig
@@ -911,6 +1026,28 @@ def run_stretch(
       if sp_preview and cfg.get("spatial_preview_config"):
         from openpilot.selfdrive.controls.lib.spatial_preview import SpatialPreviewConfig
         sp_cfg = SpatialPreviewConfig(**dict(cfg["spatial_preview_config"]))
+      init_learned_plant = None
+      if cfg.get("init_lr") is not None:
+        al, ar = cfg["init_lr"]
+        init_learned_plant = {
+          "alpha_ti_left": float(al),
+          "alpha_ti_right": float(ar),
+          "alpha_stock_left": float(al),
+          "alpha_stock_right": float(ar),
+          "qual_s": 60.0,
+          "stock_qual_s": 60.0,
+        }
+
+      forbidden_patch_keys = [
+        k for k in ("wire_fb", "plant_offset", "unwind_kd", "delay_horizon")
+        if bool(cfg.get(k, False))
+      ]
+      if forbidden_patch_keys:
+        raise ValueError(
+          f"Controller monkey-patching keys {forbidden_patch_keys} are banned in onnx_parallel_bench.py; "
+          "benchmarks must execute the unmodified production controller."
+        )
+
       world = VirtualCX5World(
         track,
         params,
@@ -935,124 +1072,28 @@ def run_stretch(
         angle_offset_deg_true=0.0,
         init_steer_ratio=19.4,
         init_angle_offset_deg=0.0,
+        init_learned_plant=init_learned_plant,
         pruned_control=pruned_ctrl,
         pruned_config=pruned_cfg,
         upstream_spatial_preview=sp_preview,
         spatial_preview_config=sp_cfg,
-        tick_observer=cc.add,
       )
-      if cfg.get("init_lr") is not None:
-        al, ar = cfg["init_lr"]
-        world.latcontrol.plant.set_multipliers(al, al, alpha_ti_right=ar, alpha_stock_right=ar)
 
-      wire_fb = bool(cfg.get("wire_fb", False))
-      plant_offset = bool(cfg.get("plant_offset", False))
-      unwind_kd = float(cfg.get("unwind_kd", 0.0))
-      delay_horizon = bool(cfg.get("delay_horizon", False))
-
-      state = {"last_wire_left": 0.0, "est_offset": 0.0, "pred_lp_off": 0.0}
-      pid_ctx = {"freeze_slew": False, "kd_delta": 0.0}
-
-      if wire_fb or plant_offset:
-        orig_cc_update = world.CI.CC.update
-
-        def _wcc(CC, CS, now_nanos):
-          new_act, sends = orig_cc_update(CC, CS, now_nanos)
-          state["last_wire_left"] = float(new_act.torqueOutputCan)
-          return new_act, sends
-
-        world.CI.CC.update = _wcc
-
-      if plant_offset:
-        world.latcontrol.update_torque_parameters = lambda f, o, fr: None
-
-      if unwind_kd > 0.0 or wire_fb:
-        orig_pid_upd = world.latcontrol.pid.update
-
-        def _wpid(error, error_rate=0.0, speed=0.0, feedforward=0.0, freeze_integrator=False, kp_override=None):
-          return orig_pid_upd(
-            error,
-            error_rate=error_rate,
-            speed=speed,
-            feedforward=feedforward + pid_ctx["kd_delta"],
-            freeze_integrator=bool(freeze_integrator or pid_ctx["freeze_slew"]),
-            kp_override=kp_override,
-          )
-
-        world.latcontrol.pid.update = _wpid
-
-      orig_lc = world.latcontrol.update
-
-      def _wlc(active, CS, VM, params_v, steer_limited, desired_curvature, curvature_limited, lat_delay, **kwargs):
-        v_ego = float(CS.vEgo)
-        slip = bool(kwargs.get("slip_inhibit", False))
-        if delay_horizon and getattr(world, "_last_model_v2", None) is not None:
-          h_s = max(0.30, min(0.50, 0.72 * float(lat_delay)))
-          kwargs["horizon_curvature"] = lac_mod.extract_horizon_curvature(world._last_model_v2, h_s)
-
-        pid_ctx["freeze_slew"] = False
-        pid_ctx["kd_delta"] = 0.0
-        if active and wire_fb:
-          prev_cmd_r = float(world.latcontrol.plant_diag.get("command", 0.0))
-          wire_r = -state["last_wire_left"]
-          err_prev = float(world.latcontrol.plant_diag.get("error", 0.0))
-          if abs(prev_cmd_r - wire_r) > 15.0 and (prev_cmd_r - wire_r) * err_prev > 0.0:
-            pid_ctx["freeze_slew"] = True
-          world.latcontrol.plant.u_prev = state["last_wire_left"]
-
-        if active and unwind_kd > 0.0 and not slip:
-          sp_prev = float(world.latcontrol.plant_diag.get("delayedRequest", 0.0))
-          meas_prev = float(world.latcontrol.plant_diag.get("measurement", 0.0))
-          err_prev = sp_prev - meas_prev
-          sr = float(CS.steeringRateDeg)
-          unwinding = abs(meas_prev) > abs(sp_prev) or (meas_prev * sp_prev < 0.0)
-          if unwinding and (err_prev * (-sr) > 0.0) and abs(sr) > 4.0:
-            mag = min(0.25, unwind_kd * (abs(sr) - 4.0))
-            pid_ctx["kd_delta"] = math.copysign(mag, sr)
-
-        if plant_offset:
-          world.latcontrol.torque_params.latAccelOffset = float(state["est_offset"])
-
-        res = orig_lc(active, CS, VM, params_v, steer_limited, desired_curvature, curvature_limited, lat_delay, **kwargs)
-
-        if active and wire_fb:
-          world.latcontrol.plant.u_prev = state["last_wire_left"]
-
-        if active and plant_offset and not slip:
-          u_l = state["last_wire_left"]
-          pred_ss_r = -world.latcontrol.plant.forward(u_l, v_ego)
-          a_dyn = 1.0 - math.exp(-0.01 / 1.0)
-          state["pred_lp_off"] += a_dyn * (pred_ss_r - state["pred_lp_off"])
-          meas_r = float(world.latcontrol.plant_diag.get("measurement", 0.0))
-          err_now = float(world.latcontrol.plant_diag.get("error", 0.0))
-          des_la = abs(float(desired_curvature) * (v_ego ** 2))
-          roll_c = float(params_v.roll) * 9.81
-          if (
-            not CS.steeringPressed and not steer_limited and not world.latcontrol.plant.ramp_in
-            and v_ego >= 13.0 and abs(u_l) < 180.0 and des_la < 0.35 and abs(err_now) < 0.12
-            and abs(float(CS.steeringRateDeg)) < 2.5 and abs(float(params_v.roll)) < 0.04
-          ):
-            resid = (meas_r - roll_c) - state["pred_lp_off"]
-            a_off = 1.0 - math.exp(-0.01 / 60.0)
-            state["est_offset"] = max(-0.35, min(0.35, state["est_offset"] + a_off * (resid - state["est_offset"])))
-        elif not active:
-          state["pred_lp_off"] = 0.0
-
-        pdiag = getattr(world.latcontrol, "plant_diag", None) or {}
-        diag_log["friction_relay"].append(float(pdiag.get("frictionRelay", 0.0)))
-        diag_log["breaker_boost"].append(float(pdiag.get("breakerBoost", 0.0)))
+      # Strictly read-only telemetry observer (zero monkey-patching of production controller or CarController!)
+      def _observe_tick(row: dict[str, Any]) -> None:
+        cc.add(row)
+        diag_log["friction_relay"].append(float(row.get("friction_relay", 0.0)))
+        diag_log["breaker_boost"].append(float(row.get("breaker_boost", 0.0)))
         diag_log["a_ego"].append(float(world.car.a_ego_ms2))
-        diag_log["lane_width_m"].append(float(world._last_road.lane_width_m))
-        return res
+        diag_log["lane_width_m"].append(float(row.get("lane_width_m", world._last_road.lane_width_m)))
 
-      world.latcontrol.update = _wlc
+      world.tick_observer = _observe_tick
       max_dur = min(75.0, float(track.length_m) / max(init_v_ms * 0.55, 6.0) + 12.0)
       card = world.run(max_duration_s=max_dur)
       wall_s = time.perf_counter() - t0
       m = _compute_drive_metrics(world, card, diag_log, stretch_spec, float(track.length_m), wall_s, dict(vision.timing))
       m.update(cc.finalize())
-      m["ff_opposing_p_on_unwind_ticks"] = int(getattr(card, "ff_opposing_p_on_unwind_ticks", 0))
-      m["max_abs_ff_hor_on_unwind"] = round(float(getattr(card, "max_abs_ff_hor_on_unwind", 0.0)), 4)
+      m.update(_extract_required_card_telemetry(card, world.car, m))
       return m
   finally:
     vision.close()
@@ -1541,7 +1582,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
   ap.add_argument("--out-dir", default="/out", help="Output directory (default: /out).")
   ap.add_argument("--out-name", default=None, help="Output filename for single-model runs (or stem for multi-model).")
   ap.add_argument("--out-prefix", default=None, help="Output filename prefix (<out-prefix><model>.json).")
-  ap.add_argument("--pruned-control", action="store_true", help="Enable Tier B2+B3 MazdaTiPrunedController in VirtualCX5World.")
+  ap.add_argument(
+    "--pruned-control",
+    dest="pruned_control",
+    action="store_true",
+    default=True,
+    help="Enable production Tier B2+B3 MazdaTiPrunedController in VirtualCX5World (default: enabled).",
+  )
+  ap.add_argument(
+    "--legacy-control",
+    dest="pruned_control",
+    action="store_false",
+    help="Opt in to legacy non-pruned LatControlTorque instead of production MazdaTiPrunedController.",
+  )
   ap.add_argument("--pruned-config-json", default=None, help="Optional JSON dict of PrunedControlConfig field overrides.")
   ap.add_argument("--upstream-spatial-preview", action="store_true", help="Enable Tier C1 20 Hz upstream spatial preview.")
   ap.add_argument("--spatial-preview-config-json", default=None, help="Optional JSON dict of SpatialPreviewConfig overrides.")
@@ -1603,9 +1656,16 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
   models = parse_models_arg(args.model, args.models)
   road_ids = parse_road_ids(args.roads)
   cfgs = select_configs(bool(args.only_live), args.configs)
-  if bool(getattr(args, "pruned_control", False)):
-    pcfg_ov = json.loads(args.pruned_config_json) if getattr(args, "pruned_config_json", None) else None
-    cfgs = [{**c, "pruned_control": True, **({"pruned_config": pcfg_ov} if pcfg_ov else {})} for c in cfgs]
+  pruned_control = bool(getattr(args, "pruned_control", True))
+  pcfg_ov = json.loads(args.pruned_config_json) if getattr(args, "pruned_config_json", None) else None
+  cfgs = [
+    {
+      **c,
+      "pruned_control": pruned_control,
+      **({"pruned_config": pcfg_ov} if (pruned_control and pcfg_ov) else {}),
+    }
+    for c in cfgs
+  ]
   if bool(getattr(args, "upstream_spatial_preview", False)):
     sp_ov = json.loads(args.spatial_preview_config_json) if getattr(args, "spatial_preview_config_json", None) else None
     cfgs = [{**c, "upstream_spatial_preview": True, **({"spatial_preview_config": sp_ov} if sp_ov else {})} for c in cfgs]
@@ -1655,7 +1715,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
 
   for m in models:
     out_file = out_paths[m]
-    out_file.write_text(json.dumps(assembled[m], indent=2))
+    meta = build_provenance_meta(
+      model_id=m,
+      models=models,
+      provider=str(args.provider),
+      pruned_control=pruned_control,
+    )
+    payload = {**assembled[m], "_meta": meta}
+    out_file.write_text(json.dumps(payload, indent=2))
     print(f"[bench] Wrote {m} -> {out_file}", flush=True)
 
   wall = time.perf_counter() - t_all

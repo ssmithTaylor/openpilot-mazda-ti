@@ -134,7 +134,16 @@ def compute_open_loop_command_deltas(
     cp = build_mazda_cx5_ti_cp(sw_cruise=True, aol=True).as_reader()
     ci = CarInterface(cp)
     vm = VehicleModel(cp)
-    lac = LatControlTorque(cp, ci, 0.01)
+    use_pruned = bool(p_cfg.get("MazdaTiPrunedControl", True))
+    lac = LatControlTorque(cp, ci, 0.01, pruned_control=use_pruned)
+    if use_pruned and (
+      not bool(getattr(lac, "pruned_control_enabled", False))
+      or getattr(lac, "pruned_controller", None) is None
+    ):
+      raise RuntimeError(
+        "sim_real_validator: LatControlTorque did not activate production MazdaTiPrunedController "
+        f"(pruned_control_enabled={getattr(lac, 'pruned_control_enabled', None)!r})"
+      )
     ccp = CarControllerParams(cp)
     kp = float(p_cfg.get("SteerKP", 0.50))
     lac.pid._k_p = [[0.0], [min(max(kp, 0.2), 1.5)]]

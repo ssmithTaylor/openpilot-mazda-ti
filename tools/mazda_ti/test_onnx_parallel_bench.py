@@ -15,14 +15,17 @@ from tools.mazda_ti.onnx_parallel_bench import (
   SELECTED_ROAD_IDS,
   WatchdogConfig,
   WatchdogWorkerPool,
+  _extract_required_card_telemetry,
   assemble_model_outputs,
   build_arg_parser,
   build_jobs,
+  build_provenance_meta,
   parse_models_arg,
   parse_road_ids,
   resolve_output_paths,
   select_configs,
 )
+from tools.mazda_ti import onnx_regression_gate as reg_gate
 
 
 @dataclass
@@ -540,6 +543,94 @@ class TestCliAndHelpers(unittest.TestCase):
     self.assertAlmostEqual(out["entry_outside_max_m"], 0.12, places=4)
     self.assertAlmostEqual(out["exit_inside_max_m"], 0.18, places=4)
     self.assertAlmostEqual(out["exit_bounce_max_m"], 0.0, places=4)
+
+  def test_pruned_control_default_true_and_legacy_opt_in(self) -> None:
+    ap = build_arg_parser()
+    args_default = ap.parse_args(["--model", "vfof223"])
+    self.assertTrue(args_default.pruned_control)
+
+    args_explicit = ap.parse_args(["--model", "vfof223", "--pruned-control"])
+    self.assertTrue(args_explicit.pruned_control)
+
+    args_legacy = ap.parse_args(["--model", "vfof223", "--legacy-control"])
+    self.assertFalse(args_legacy.pruned_control)
+
+    for cfg in LIVE_CONFIGS:
+      self.assertTrue(cfg["pruned_control"])
+
+  def test_extract_required_card_telemetry_fails_closed(self) -> None:
+    class _CardOk:
+      ff_opposing_p_on_unwind_ticks = 2
+      max_abs_ff_hor_on_unwind = 0.031415
+
+    class _CarOk:
+      can_tap_events = [(1.0, 1), (2.0, -1), (3.0, -1)]
+
+    got = _extract_required_card_telemetry(_CardOk(), _CarOk(), {})
+    self.assertEqual(got["ff_opposing_p_on_unwind_ticks"], 2)
+    self.assertAlmostEqual(got["max_abs_ff_hor_on_unwind"], 0.0314, places=4)
+    self.assertEqual(got["n_set_plus_taps"], 1)
+    self.assertEqual(got["n_set_minus_taps"], 2)
+
+    class _CardMissingFf:
+      max_abs_ff_hor_on_unwind = 0.0
+
+    with self.assertRaises(RuntimeError):
+      _extract_required_card_telemetry(_CardMissingFf(), _CarOk(), {})
+
+    class _CardMissingMax:
+      ff_opposing_p_on_unwind_ticks = 0
+
+    with self.assertRaises(RuntimeError):
+      _extract_required_card_telemetry(_CardMissingMax(), _CarOk(), {})
+
+    class _CarMissingTaps:
+      pass
+
+    with self.assertRaises(RuntimeError):
+      _extract_required_card_telemetry(_CardOk(), _CarMissingTaps(), {})
+
+  def test_provenance_meta_and_vendored_run_bench_v2(self) -> None:
+    meta_ok = build_provenance_meta(
+      model_id="vfof223",
+      models=["vfof223", "fof223", "tsf"],
+      provider="cuda",
+      pruned_control=True,
+      starpilot_sha="abc1234",
+      git_sha="def5678",
+    )
+    self.assertTrue(meta_ok["pruned_control"])
+    self.assertEqual(meta_ok["scorer"], "tools.mazda_ti.run_bench_v2")
+    errs_ok = reg_gate.validate_provenance("vfof223", meta_ok, meta_ok, require_provenance=True)
+    self.assertEqual(errs_ok, [])
+
+    meta_legacy = build_provenance_meta(
+      model_id="vfof223",
+      models=["vfof223"],
+      provider="cuda",
+      pruned_control=False,
+      starpilot_sha="abc1234",
+      git_sha="def5678",
+    )
+    errs_legacy = reg_gate.validate_provenance("vfof223", meta_ok, meta_legacy, require_provenance=True)
+    self.assertTrue(any("pruned_control" in e for e in errs_legacy), errs_legacy)
+
+    import ast
+    scorer_path = Path(__file__).resolve().parent / "run_bench_v2.py"
+    self.assertTrue(scorer_path.is_file(), f"Vendored scorer missing: {scorer_path}")
+    tree = ast.parse(scorer_path.read_text(encoding="utf-8"))
+    defined_names: set[str] = set()
+    for node in tree.body:
+      if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+        defined_names.add(node.name)
+      elif isinstance(node, ast.Assign):
+        for tgt in node.targets:
+          if isinstance(tgt, ast.Name):
+            defined_names.add(tgt.id)
+      elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        defined_names.add(node.target.id)
+    for req in ("BENCH_DIR", "DAY_STRETCHES", "MANIFEST_PATH", "SQLITE_PATH", "StarPilotFacsimileVisionProvider", "_compute_drive_metrics"):
+      self.assertIn(req, defined_names)
 
 
 if __name__ == "__main__":
