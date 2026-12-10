@@ -1051,6 +1051,8 @@ def run_stretch(
       wall_s = time.perf_counter() - t0
       m = _compute_drive_metrics(world, card, diag_log, stretch_spec, float(track.length_m), wall_s, dict(vision.timing))
       m.update(cc.finalize())
+      m["ff_opposing_p_on_unwind_ticks"] = int(getattr(card, "ff_opposing_p_on_unwind_ticks", 0))
+      m["max_abs_ff_hor_on_unwind"] = round(float(getattr(card, "max_abs_ff_hor_on_unwind", 0.0)), 4)
       return m
   finally:
     vision.close()
