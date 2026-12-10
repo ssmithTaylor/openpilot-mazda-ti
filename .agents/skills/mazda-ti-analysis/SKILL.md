@@ -17,9 +17,11 @@ Establish current repo state (`git status`, `HEAD`, active driving model, and ta
 
 ## Disclosed References (Read on Trigger)
 
-- **Terms, repo map, sign conventions & gotchas** (read first after compaction, when checking left+ vs right+ signs, or when touching `latcontrol_torque`, `ti_curve_plannerd`, `software_cruise`, or driving models):
+- **Terms, repo map, sign conventions & gotchas** (read first after compaction, when checking left+ vs right+ signs, or when touching `mazda_ti_pruned_control`, `latcontrol_torque`, `ti_curve_plannerd`, `software_cruise`, or driving models):
   → [GLOSSARY.md](GLOSSARY.md) and [CONTEXT.md](../../../CONTEXT.md)
-- **StarPilot `mazda-ti-port` build, Docker preflight, long-route stiction sim, Comma 3X deploy & post-drive rlog check** (read whenever editing `F:\repos\starpilot`, running `VirtualCX5World`, deploying to Comma 3X, or diagnosing a recent StarPilot drive):
+- **System architecture, IPC transports, single-source contract owners, 9 enforced `@seam:` tags & comfort scorecard** (read before editing cross-process signals, limits/clamps, curve/cruise authority, standstill handling, simulator seams, or adding new regimes like cold weather / wet grip):
+  → [ARCHITECTURE_SEAMS.md](ARCHITECTURE_SEAMS.md)
+- **StarPilot `mazda-ti-port` build, 17 parity gates, Docker preflight, 3-model GPU ONNX gate, Comma 3X deploy & post-drive rlog check** (read whenever editing `F:\repos\starpilot`, running `VirtualCX5World`, deploying to Comma 3X, or diagnosing a recent StarPilot drive):
   → [STARPILOT_WORKFLOW.md](STARPILOT_WORKFLOW.md)
 - **Parameter relationship graph, 2D sensitivity/interaction workbench, wet-road/hydroplaning couplings & sim-to-real / `ti_ab` A/B validation** (read whenever tuning parameters, answering knob interdependency or what-if questions, checking autotuner pushback, investigating wet-road traction/whip couplings, or validating `VirtualCX5World` against real rlogs):
   → [PARAM_GRAPH.md](PARAM_GRAPH.md)
@@ -36,3 +38,7 @@ Establish current repo state (`git status`, `HEAD`, active driving model, and ta
 4. **Daemon & deploy gate:** Never subscribe to recorder-only cereal services (e.g. `modelIdentity`) in `SubMaster`. Before deploying to Comma 3X, pass full Docker preflight (`run_preflight.py`, including `test_preflight_daemons.py`); after fast-forwarding `/data/openpilot`, run the live on-device startup smoke check.
 5. **Evidence separation:** Distinguish software/command equivalence (fixed-motion replay), closed-loop simulation (`VirtualCX5World`), and real on-road handling (observed lane motion + rider confirmation). Preserve the vehicle envelope (`TI ±600`, `stock EPS ±308`, no unapproved Panda safety edits).
 6. **Storage discipline:** Write bulky scratch/caches to `C:` temp; preserve raw drive logs in `E:\openpilot-mazda-ti-data\`; pull from `/data/media/0/realdata/` throttled near `10 MB/s`.
+7. **Zero-sprawl & cold-start first:** Prefer single-source physical derivations over new user-facing magic knobs; every controller/curve change must work cleanly for a cold-start / new-car entrant, not just a pre-warmed car.
+8. **Root-cause parity (never mask in sim or loosen tests):** Never monkey-patch production hooks in `world_runner.py`, feed unshipped sensor rates to sim `latcontrol`, or loosen a failing test; diagnose and fix the underlying root cause.
+9. **Seam & attribution discipline:** Query `parity_enforcement --seam` before editing cross-process contracts, keep `# LINT.IfChange`/`ThenChange` blocks in sync (`--diff-check HEAD`), and keep behavioral control rewrites separate from structural cleanups when deploying for a test drive.
+10. **Dual-repo skill sync:** Full copies of `mazda-ti-analysis` live in both `F:\repos\openpilot-mazda-ti\.agents\skills\mazda-ti-analysis\` and `F:\repos\starpilot\.agents\skills\mazda-ti-analysis\`. Whenever updating this skill in one repo, sync the update to the other repo too.

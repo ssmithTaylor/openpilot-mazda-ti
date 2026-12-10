@@ -2,6 +2,8 @@
 
 Use this reference whenever tuning Mazda CX-5 TI parameters, answering parameter-coupling or wet-road/hydroplaning questions, checking whether `VirtualCX5World` matches reality, or analyzing an on-car `ti_ab` A/B drive.
 
+> **Pruned-mode caveat:** `param_graph` was originally built around the legacy `latcontrol_torque` path (`pruned_control=0`). Active production runs `MazdaTiPrunedController` (`pruned_control.flag = 1`), where legacy `onlineFriction` / `onlineAngleFloor` knobs are inactive. Always run `cli audit` and verify a knob is active in pruned mode before acting on `what-if` or `rank` output.
+
 ## 1. Architecture & Capabilities (`tools/mazda_ti/param_graph/`)
 
 - **Canonical Equation-Derived Graph (`graph_spec.py`):** **71 nodes** (`knob_param`, `knob_const`, `plant_state`, `hub`, `autotuner_state`, `metric`) and **83 typed edges** anchored directly to StarPilot source files (`F:\repos\starpilot`) via Python AST verification:

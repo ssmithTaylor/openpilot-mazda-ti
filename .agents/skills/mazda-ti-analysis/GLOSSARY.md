@@ -10,7 +10,7 @@ Quick-lookup technical reference across sessions and compaction. For domain term
 | `/data/openpilot` (Comma 3X) | Live on-device checkout (fast-forward from `origin/mazda-ti-port`) | `mazda-ti-port` |
 | `F:\repos\openpilot-mazda-ti` | Historical FrogPilot/MoreTore fork, `tools/mazda_ti` replay/analysis tools, skills, `CONTEXT.md` | Analysis & skills workspace |
 | `/data/media/0/realdata/` (Comma 3X) | Live StarPilot drive logs (`rlog.zst`, `qlog.zst`) — **not** `_konik` | Pull throttled (`~10 MB/s`) |
-| `/data/ti_curve/` (Comma 3X) | Persistent curve data: `curve_memory_v1.npz`, `ingested_routes.json`, `fc_ratio_learned.json` | Private — never commit |
+| `/data/ti_curve/` (Comma 3X) | Persistent curve & plant data: `pruned_control.flag` (`=1`), `plant_alpha_learned.json` (preserve across deploys!), `curve_memory_v1.npz`, `ingested_routes.json`, `fc_ratio_learned.json` | Private — never commit |
 | `E:\openpilot-mazda-ti-data\` | Local PC archive of pulled rlogs/qlogs (disposable bulky scratch on `C:` temp) | Never commit |
 
 ## 2. Sign Conventions (Zero-Tolerance Check)
@@ -29,14 +29,15 @@ Quick-lookup technical reference across sessions and compaction. For domain term
 
 ## 3. Production Modules & Telemetry Fields
 
-### Lateral Control (`openpilot/selfdrive/controls/lib/latcontrol_torque.py`)
-- `FRICTION_TORQUE = 0.08` — initial safe prior; online breakaway learner adapts `self.friction_torque` within `[0.06, 0.135]` using `0.72 * |du_break| / u_max` on clean breakaways (`_stick_frames >= 6`, `wheel_rate >= 1.0 deg/s`).
-- `PLANT_ANGLE_FLOOR_DEG = 0.35` — rural straight-road deadzone floor; online chatter/stuck guard adapts `self.online_angle_floor_deg` within `[0.24, 0.45]`.
-- `PLANT_HWY_ANGLE_FLOOR_DEG = 0.50` — speed-blended floor from `50 → 70 mph` so `≥70 mph` interstate driving never wobbles.
-- `UNWIND_I_BLEED_TAU = 0.25 s` — bleeds and freezes same-sign refill of stale `pid.i` when `pid.i * ff_rate < 0` and `|ff_rate| > 0.45`.
-- `SLIP_WHIP_RATE_LO = 15.0 deg/s`, `SLIP_WHIP_RATE_HI = 45.0 deg/s`, `SLIP_WHIP_DAMP_MAX = 0.65` — same-direction rack-whip torque attenuation during active `slip_inhibit` (interacts strongly with `TiSteerDeltaDown` in `CarController`).
-- `plant_diag` key fields: `onlineFriction`, `onlineAngleFloor`, `chatterRate`, `straightStuck`, `onlineAlpha`, `frictionRelay`, `breakerBoost`, `columnLatch`, `integralBefore`, `integralAfter`.
-- Runtime rule: **100 Hz, strictly zero-allocation scalar math, zero disk I/O.**
+### Lateral Control (`mazda_ti_pruned_control.py`, `latcontrol_torque.py`, `lateral_plant.py`)
+- **Active production controller:** `MazdaTiPrunedController` (`openpilot/selfdrive/controls/lib/mazda_ti_pruned_control.py`), enabled via `/data/ti_curve/pruned_control.flag = 1` (`spatial_preview.flag` absent).
+- **B4 3×3 RLS & `PlantCapacitySnapshot` (`opendbc_repo/opendbc/car/mazda/lateral_plant.py`):** Identifies `y = alpha_stock * x_s + alpha_ti * x_t - c_off + b_off` per turn side (`ONLINE_RLS_TRACK_TAU = 10.0 s`, first-curve collinear Branch 4 `ONLINE_ALPHA_TAU = 12.0 s`), persists to `/data/ti_curve/plant_alpha_learned.json`, and broadcasts live at `0.2 Hz` via `TiLivePlant` tmpfs (`PlantCapacitySnapshot`, peak-capacity correction `c_off / 2.15`).
+- **Unified Coulomb preload:** `TiLateralPlant.coulomb_counts()` derives `f_c` (~`32.6 cnt` CX-5 prior, clamped `[15, 55]`) using `force_stock_ti=True` so low-speed `LKAS_BLOCK` never causes a `55 cnt` cliff.
+- **Guarded `HORIZON_FF`:** Active for curve turn-in (`+2.2 cm` clearance / `-2.3 cm` exit bounce), strictly zeroed (`ff_hor = 0.0`) on `unwind_active`, `des_la_rate * desired_la < -0.05`, `ff_hor * p_right < 0`, `slip_inhibit`, or `lane_change_active` (enforced: `ff_opposing_p_on_unwind_ticks == 0`).
+- **Straight-gated `d_hat` freeze:** Stuck-rack disturbance-observer freeze gated to `(sr_abs < 0.75) and (abs(meas_f) < 0.25)`.
+- **`SteerKP` semantics (`values.py` canonical clamp):** Scales speed-scheduled `Kp(v)` around `0.45` default (`[0.225, 0.90]` effective clamp; UI `[0.25, 0.90]`).
+- **Legacy path note:** Legacy `latcontrol_torque._update_with_plant` (`pruned_control=0`) and its `FRICTION_TORQUE=0.08`, `PLANT_ANGLE_FLOOR_DEG`, `onlineFriction`, and `onlineAngleFloor` knobs are **inactive in production** — do not tune them for active drives.
+- **Runtime rule:** **100 Hz, strictly zero-allocation scalar math, zero flash disk I/O.**
 
 ### Hydroplane & Traction Guard (`openpilot/starpilot/mazda_ti/traction_guard.py`)
 - 100 Hz 3-stage traction guard (`TractionGuard`, `early_slip_detected`) fusing `CS.espActive`, 4-wheel CAN `WHEEL_SPEEDS` (`FL/FR/RL/RR`), and steered-vs-IMU yaw mismatch (`|curv*v² - yaw_imu*v|`).
@@ -56,12 +57,13 @@ Quick-lookup technical reference across sessions and compaction. For domain term
 - `ti_curve_memory_updater.py`: offroad daemon ingesting `qlog.zst` (15× faster than `rlog.zst`), rejecting turn-offs/blinker/low-speed/high-yaw outliers to prevent straight-road curvature poisoning, and mirroring new two-lane roads.
 
 ### Software Cruise (`openpilot/starpilot/software_cruise/engine.py`, `openpilot/starpilot/car/mazda/redneck_cruise.py`)
-- `select_target_speed(...)`: arbitrates `driver_ceiling_ms`, `slc_cap_ms`, `curve_cap_ms`, `nav_cap_ms`, and E2E/lead slowdown.
+- `select_target_speed(...)`: arbitrates `driver_ceiling_ms`, `slc_cap_ms`, `curve_cap_ms` (`TiCurvePlan` is authoritative over StarPilot `CurveHost` when fresh), `nav_cap_ms`, and E2E/lead slowdown.
+- **Standstill & MRCC floor:** `SET-`/`SET+` are gated at/below MRCC's `20 mph` floor behind stopping leads and on `cs.standstill or cs.cruiseState.standstill`; Mazda `carcontroller.py` applies a `0.25 s` (`resume_counter >= 25`) standstill `0x09D RES` debounce.
 - `E2E_DECEL_ACTIVATION_MS2 = -0.25`: active E2E braking threshold. Between `-0.25` and `0.0` on an open road (`not lead_present and not should_stop`), `e2e_open_road_recovering` prevents tiny coast ripples from freezing post-curve speed recovery.
 - `CRZ_BTNS` (`0x09D`) tap cadence: `0.20 s` fast cycle with fallback; Mazda MRCC cluster floor `20 mph`.
 
 ### Driving Models (Comfort Finalists on Comma 3X)
-- `fof223` (Filet of Fish 223 — active default), `vfof223`, `wmi923`, `wmi1123`, `tsf`.
+- **`vfof223`** (active Comma 3X default), **`fof223`**, **`tsf`** — all 3 are gated together in the 3-model GPU-parallel ONNX regression-diff gate (`COLD` & `WARM`); `wmi923`, `wmi1123` also supported.
 - Known static `FC_RATIO_BY_MODEL`: `north-dakota` (default prior), `dark-souls`. All other models automatically calibrate online via `OnlineFcRatioLearner`.
 
 ## 4. Non-Negotiable Operational Rules
