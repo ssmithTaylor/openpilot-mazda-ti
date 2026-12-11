@@ -215,6 +215,15 @@ def validate_provenance(
       errs.append(f"{model}: {side} provenance must be a dict, got {type(meta).__name__}")
       return
     _scan_nonfinite_nested(meta, f"{model}/{side}._meta", errs)
+    if meta.get("sources_changed"):
+      errs.append(f"{model}: {side} source files changed during the run")
+    if meta.get("job_errors"):
+      errs.append(f"{model}: {side} benchmark contains failed jobs")
+    if meta.get("schema_version") == 2:
+      hashes = meta.get("source_sha256")
+      if not isinstance(hashes, dict) or not hashes or not all(isinstance(h, str) and len(h) == 64 and
+          all(c in "0123456789abcdef" for c in h) for h in hashes.values()):
+        errs.append(f"{model}: {side} missing or invalid source hashes")
     if "pruned_control" not in meta:
       errs.append(f"{model}: {side} provenance missing required 'pruned_control'")
     elif type(meta["pruned_control"]) is not bool or meta["pruned_control"] is not True:
@@ -243,7 +252,7 @@ def validate_provenance(
   _check_one("candidate", cand_meta)
 
   if isinstance(base_meta, dict) and isinstance(cand_meta, dict):
-    for key in ("plant_profile", "plant_preset"):
+    for key in ("plant_profile", "plant_preset", "provider", "basic_graph_opt", "scenario_suite", "seeds"):
       if key in base_meta or key in cand_meta:
         if base_meta.get(key) != cand_meta.get(key):
           errs.append(

@@ -21,6 +21,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import gc
+import hashlib
 import json
 import math
 import multiprocessing as mp
@@ -675,9 +676,7 @@ def assemble_model_outputs(
   }
   for res in results:
     if res.error is not None:
-      raise RuntimeError(
-        f"Benchmark job failed ({res.model_id}:{res.config_id} | {res.road_id}): {res.error}"
-      )
+      continue
     grouped[res.model_id][res.config_id].append(res)
 
   assembled: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -728,13 +727,48 @@ def resolve_output_paths(
 # Lazy Container Runtime & Single-Stretch Runner (executes inside worker)
 # ---------------------------------------------------------------------------
 
+def source_provenance(starpilot: Path, companion: Path) -> dict[str, Any]:
+  files = [
+    "openpilot/selfdrive/controls/lib/mazda_ti_pruned_control.py",
+    "openpilot/selfdrive/controls/lib/latcontrol_torque.py",
+    "opendbc_repo/opendbc/car/mazda/lateral_plant.py",
+    "openpilot/starpilot/lateral/lane_change_smoothing.py",
+    "openpilot/starpilot/mazda_ti/ti_curve_demand.py",
+    "openpilot/starpilot/mazda_ti/ti_curve_plan.py",
+    "openpilot/starpilot/mazda_ti/preflight/real_plant.py",
+    "openpilot/starpilot/mazda_ti/preflight/world_physics.py",
+    "openpilot/starpilot/mazda_ti/preflight/world_runner.py",
+  ]
+  hashes = {f: hashlib.sha256((starpilot / f).read_bytes()).hexdigest() for f in files}
+  for name in ("onnx_parallel_bench.py", "run_bench_v2.py"):
+    path = "tools/mazda_ti/" + name
+    hashes[path] = hashlib.sha256((companion / path).read_bytes()).hexdigest()
+  dirty = {}
+  for name, root in (("starpilot", starpilot), ("companion", companion)):
+    try:
+      git = ["git", "-c", "safe.directory=*", "-C", str(root)]
+      paths = files if name == "starpilot" else [p for p in hashes if p.startswith("tools/")]
+      # A modified mounted source already proves this tree dirty. Avoid walking an
+      # entire host worktree over the container bind mount in the usual editing case.
+      diff = subprocess.run([*git, "diff", "--quiet", "HEAD", "--", *paths], timeout=30, capture_output=True)
+      if diff.returncode == 1:
+        dirty[name] = True
+      else:
+        diff.check_returncode()
+        status = subprocess.run([*git, "status", "--porcelain"], capture_output=True, timeout=30, check=True)
+        dirty[name] = bool(status.stdout)
+    except (OSError, subprocess.SubprocessError):
+      dirty[name] = None
+  return {"source_sha256": hashes, "dirty": dirty}
+
+
 def _detect_git_sha(repo_path: Path) -> str:
   """Read HEAD commit SHA from ``repo_path`` without raising if git is unavailable."""
   try:
     if not repo_path.exists():
       return "unknown"
     proc = subprocess.run(
-      ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+      ["git", "-c", "safe.directory=*", "-C", str(repo_path), "rev-parse", "HEAD"],
       capture_output=True,
       text=True,
       timeout=3.0,
@@ -761,10 +795,6 @@ def build_provenance_meta(
   """Build a fail-closed ``_meta`` provenance block compatible with ``onnx_regression_gate.py``."""
   sp_sha = starpilot_sha if starpilot_sha is not None else _detect_git_sha(Path("/starpilot"))
   repo_sha = git_sha if git_sha is not None else _detect_git_sha(Path(__file__).resolve().parents[2])
-  if sp_sha == "unknown" and repo_sha != "unknown":
-    sp_sha = repo_sha
-  if repo_sha == "unknown" and sp_sha != "unknown":
-    repo_sha = sp_sha
   ts = timestamp if timestamp is not None else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
   return {
     "schema_version": 1,
@@ -921,16 +951,16 @@ def _configure_ort(default_provider: str, threads: int, rt: dict[str, Any] | Non
         "CPUExecutionProvider",
       ]
     else:
+      if provider == "cuda":
+        raise RuntimeError("CUDAExecutionProvider unavailable; select --provider cpu for CPU execution")
       provs = ["CPUExecutionProvider"]
-    try:
-      sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=provs)
-    except Exception:
-      opts_b = ort.SessionOptions()
-      opts_b.intra_op_num_threads = int(threads)
-      opts_b.inter_op_num_threads = 1
-      opts_b.log_severity_level = 3
-      opts_b.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-      sess = ort.InferenceSession(str(onnx_path), sess_options=opts_b, providers=provs)
+    if rt.get("basic_graph_opt"):
+      opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=provs)
+    expected = "CUDAExecutionProvider" if provider == "cuda" else "CPUExecutionProvider"
+    if sess.get_providers()[0] != expected:
+      raise RuntimeError(f"ORT loaded {sess.get_providers()} with {expected} requested")
+    sess.disable_fallback()
     return sess, sess.get_providers()[0]
 
   son._make_ort_session = _make_sess
@@ -989,6 +1019,8 @@ def run_stretch(
   net.reset()
   init_mph = float(np.median(track.speed_limit_mph[:min(25, len(track.speed_limit_mph))]))
   init_mph = float(max(22.0, min(80.0, round(init_mph))))
+  if cfg.get("scenario") == "lead_restart":
+    init_mph = 25.0  # signed-stop preflight approach
   init_v_ms = init_mph * 0.44704
 
   vision = StarPilotFacsimileVisionProvider(
@@ -1048,6 +1080,26 @@ def run_stretch(
           "benchmarks must execute the unmodified production controller."
         )
 
+      scenario = cfg.get("scenario", "matrix")
+      actions = []
+      target_lane = None
+      corridor_min = math.inf
+      destination_clearance = None
+      if scenario != "matrix":
+        from openpilot.starpilot.mazda_ti.preflight.world_runner import DriverAction
+        if scenario == "lane_change":
+          from openpilot.starpilot.mazda_ti.lane_drift import CAR_HALF_WIDTH
+          actions = [DriverAction(kind="lane_change", t_start=3.5, t_end=12.6, value="left", param=0.6)]
+        elif scenario == "lead_restart":
+          actions = [DriverAction(at_t=0., kind="lead_car", duration_s=8., value=f"v0={init_mph},v1=0,d=12"),
+                     DriverAction(at_t=8., kind="lead_car", duration_s=12., value="v0=0,v1=0,d=4"),
+                     DriverAction(at_t=20., kind="lead_car", duration_s=10., value=f"v0=0,v1={init_mph},d=15"),
+                     DriverAction(at_t=21., kind="resume")]
+          stopped, moving, resume = actions[1:]
+      bias = 0.0
+      if scenario == "alignment":
+        from openpilot.starpilot.mazda_ti.preflight.real_plant import A_BIAS_TEST_CAR
+        bias = A_BIAS_TEST_CAR
       world = VirtualCX5World(
         track,
         params,
@@ -1055,18 +1107,18 @@ def run_stretch(
         init_speed_mph=init_mph,
         slc_enabled=False,
         curve_enabled=True,
-        e2e_enabled=False,
+        e2e_enabled=scenario == "lead_restart",
         aol=False,
         vision_provider=vision,
         steer_kp=0.45,
-        rack_tau_s=0.55,
+        rack_tau_s=None if cfg.get("plant_preset") == "calibrated" else BENCH_PLANT_PROFILE["rack_tau_s"],
         steer_delay_s=0.15,
         rack_stiction_counts=65.0,
         sas_noise_deg=0.05,
         sas_quantize=True,
         left_gain=0.96,
         right_gain=0.88,
-        align_bias_la=0.0,
+        align_bias_la=bias, init_lat_accel_offset=bias if scenario == "alignment" else None, seed=cfg.get("seed", 0),
         bank_assist_frac=0.80,
         steer_ratio_true=19.4,
         angle_offset_deg_true=0.0,
@@ -1080,8 +1132,39 @@ def run_stretch(
       )
 
       # Strictly read-only telemetry observer (zero monkey-patching of production controller or CarController!)
+      counts = dict(curve_ticks=0, reversal_ticks=0, signaled_lc_ticks=0, lead_stop_ticks=0, restart_ticks=0,
+                    matching_offset_ticks=0)
       def _observe_tick(row: dict[str, Any]) -> None:
+        nonlocal target_lane, corridor_min, destination_clearance
         cc.add(row)
+        if abs(row["road_k"]) >= 0.0015:  # run_bench_v2 mid-corner mask
+          counts["curve_ticks"] += 1
+          counts["reversal_ticks"] += getattr(world.latcontrol.pruned_controller, "_reversal_s", 0.) > 0.
+        if scenario == "lane_change":
+          counts["signaled_lc_ticks"] += bool(row["in_lane_change"] and (row["left_blinker"] or row["right_blinker"]))
+          y, width = row["y_err"], row["lane_width_m"]
+          half_space = width / 2 - CAR_HALF_WIDTH
+          if target_lane is None and row["in_lane_change"] and row["y_target"] < 0:
+            target_lane = row["y_target"]  # committed destination of this leftward maneuver
+          if target_lane is None:
+            clearance = half_space - abs(y)
+          else:
+            destination_clearance = half_space - abs(y - target_lane)
+            if row["in_lane_change"] or row["t_s"] < actions[0].at_t + actions[0].duration_s:
+              clearance = min(half_space + y - target_lane, half_space - y)
+            else:
+              clearance = destination_clearance
+          corridor_min = min(corridor_min, clearance)
+        elif scenario == "lead_restart":
+          # Count an actual stopped ego behind the held lead, followed by rolling
+          # ego during the scripted moving-lead interval, after the resume request.
+          now = row["t_s"]
+          counts["lead_stop_ticks"] += bool(stopped.at_t <= now < moving.at_t and row["lead_present"]
+                                           and row["cruise_standstill"] and row["standstill"])
+          counts["restart_ticks"] += bool(counts["lead_stop_ticks"] and resume.at_t <= now < moving.at_t + moving.duration_s
+                                         and row["lead_present"] and not row["standstill"] and row["v_ego"] > 0)
+        elif scenario == "alignment":
+          counts["matching_offset_ticks"] += abs(row["lat_accel_offset"] - bias) <= 1e-6
         diag_log["friction_relay"].append(float(row.get("friction_relay", 0.0)))
         diag_log["breaker_boost"].append(float(row.get("breaker_boost", 0.0)))
         diag_log["a_ego"].append(float(world.car.a_ego_ms2))
@@ -1089,10 +1172,25 @@ def run_stretch(
 
       world.tick_observer = _observe_tick
       max_dur = min(75.0, float(track.length_m) / max(init_v_ms * 0.55, 6.0) + 12.0)
-      card = world.run(max_duration_s=max_dur)
+      if scenario == "lead_restart":
+        # Include the scripted deceleration, standstill and restart in addition to free travel.
+        max_dur = max(max_dur, track.length_m / init_v_ms + sum(action.duration_s for action in actions[:-1]))
+      card = world.run(max_duration_s=max_dur, actions=actions)
       wall_s = time.perf_counter() - t0
       m = _compute_drive_metrics(world, card, diag_log, stretch_spec, float(track.length_m), wall_s, dict(vision.timing))
+      required = {"lane_change": ("signaled_lc_ticks",), "lead_restart": ("lead_stop_ticks", "restart_ticks"),
+                  "alignment": ("matching_offset_ticks",)}
+      for exposure in required.get(scenario, ()):
+        if not counts[exposure]:
+          raise RuntimeError(f"{scenario} missing required exposure {exposure}")
+      if scenario == "lane_change":
+        if target_lane is None or destination_clearance is None:
+          raise RuntimeError("Signaled maneuver never acquired its destination lane")
+        # Keep the ordinary single-lane score for audit. Crossing the internal divider is expected.
+        m.update(lc_corridor_min_clearance_m=corridor_min, lc_destination_clearance_m=destination_clearance,
+                 lc_target_lane_m=target_lane, lc_finished_in_destination=destination_clearance >= 0.)
       m.update(cc.finalize())
+      m.update(counts, seed=cfg.get("seed", 0), scenario=scenario, align_bias_la=bias)
       m.update(_extract_required_card_telemetry(card, world.car, m))
       return m
   finally:
@@ -1134,6 +1232,7 @@ def _worker_process_main(worker_id: int, conn: Connection, provider: str, thread
             cached_net = None
             cached_model_id = None
             gc.collect()
+          rt['basic_graph_opt'] = job.config.get('basic_graph_opt', False)
           cached_net = _load_model(job.model_id, provider, threads, rt=rt)
           cached_model_id = job.model_id
           conn.send({
@@ -1218,6 +1317,7 @@ class _WorkerSlot:
   loaded_model_id: str | None = None
   current_job: BenchJob | None = None
   terminated: bool = False
+  started_at: float = 0.0
 
 
 class _SubprocessWorkerHandle:
@@ -1298,7 +1398,11 @@ class WatchdogWorkerPool:
     sleep_fn: Callable[[float], None] | None = None,
     log_fn: Callable[[str], None] | None = None,
     telemetry_interval_s: float = 5.0,
+    job_timeout_s: float = 900.,
   ) -> None:
+    if not math.isfinite(job_timeout_s) or job_timeout_s <= 0:
+      raise ValueError("job timeout must be positive and finite")
+    self.job_timeout_s = job_timeout_s
     self.requested_max_workers = max(1, int(max_workers))
     self.provider = str(provider).lower()
     self.threads = max(1, int(threads))
@@ -1377,6 +1481,7 @@ class WatchdogWorkerPool:
     completed_now = 0
     dead_indices: list[int] = []
     for idx, slot in enumerate(slots):
+      failed_job = False
       for ev in slot.handle.poll_events():
         etype = ev.get("event")
         if etype == "started":
@@ -1397,6 +1502,8 @@ class WatchdogWorkerPool:
           completed_now += 1
           row = res.row
           if res.error is not None:
+            # A CUDA error can poison every subsequent session in this process.
+            failed_job = True
             self._log(f"[{res.model_id}:{res.config_id:14s} | {res.road_id}] ERROR: {res.error.splitlines()[0]}")
           else:
             self._log(
@@ -1406,7 +1513,9 @@ class WatchdogWorkerPool:
               f"midSD={row.get('mid_corner_y_sd_m')} exIn={row.get('exit_inside_max_m')} "
               f"exBnc={row.get('exit_bounce_max_m')} (w{res.worker_id}, {res.elapsed_s:.1f}s)"
             )
-      if not slot.handle.is_alive() and not slot.terminated:
+      elapsed = time.monotonic() - slot.started_at
+      timed_out = slot.busy and elapsed >= self.job_timeout_s
+      if (failed_job or timed_out or not slot.handle.is_alive()) and not slot.terminated:
         if slot.busy and slot.current_job is not None:
           job = slot.current_job
           results.append(BenchResult(
@@ -1418,8 +1527,8 @@ class WatchdogWorkerPool:
             row={},
             worker_id=slot.worker_id,
             worker_pid=slot.pid,
-            elapsed_s=0.0,
-            error=f"Worker #{slot.worker_id} (pid={slot.pid}) exited unexpectedly",
+            elapsed_s=elapsed,
+            error=f"Job timed out after {elapsed:.1f}s" if timed_out else f"Worker #{slot.worker_id} (pid={slot.pid}) exited unexpectedly",
           ))
           completed_now += 1
         dead_indices.append(idx)
@@ -1497,6 +1606,7 @@ class WatchdogWorkerPool:
           job = self._pick_job_for_worker(pending, slot, slots)
           slot.busy = True
           slot.current_job = job
+          slot.started_at = time.monotonic()
           if not slot.has_cuda_context:
             slot.starting_context = True
           slot.handle.send_job(job)
@@ -1559,6 +1669,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     help="Comma-separated list of model IDs to run in one shared watchdog-managed pool (e.g. vfof223,fof223,tsf).",
   )
   ap.add_argument("--provider", default="cuda", choices=("cuda", "cpu"))
+  ap.add_argument("--job-timeout-s", type=float, default=900., help="Deadline per dispatched job, including model loading.")
+  ap.add_argument("--basic-graph-opt", action="store_true", help="Explicitly select ORT basic graph optimization.")
+  ap.add_argument("--plant-preset", choices=("benchmark", "calibrated"), default="benchmark")
+  ap.add_argument("--scenario-suite", choices=("matrix", "qualification"), default="matrix")
+  ap.add_argument("--seeds", type=int, default=1, help="Run consecutive simulator seeds starting at zero.")
   ap.add_argument("--threads", type=int, default=2, help="ORT intra-op threads per worker.")
   ap.add_argument(
     "--max-workers",
@@ -1670,6 +1785,13 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
     sp_ov = json.loads(args.spatial_preview_config_json) if getattr(args, "spatial_preview_config_json", None) else None
     cfgs = [{**c, "upstream_spatial_preview": True, **({"spatial_preview_config": sp_ov} if sp_ov else {})} for c in cfgs]
 
+  if args.seeds < 1:
+    raise ValueError("--seeds must be positive")
+  scenarios = ("lane_change", "lead_restart", "alignment") if args.scenario_suite == "qualification" else ("matrix",)
+  cfgs = [{**cfg, "seed": seed, "scenario": scenario, "plant_preset": args.plant_preset,
+           "basic_graph_opt": args.basic_graph_opt,
+           "id": cfg["id"] + ("_" + scenario if scenario != "matrix" else "") + (f"_s{seed}" if args.seeds > 1 else "")}
+          for cfg in cfgs for scenario in scenarios for seed in range(args.seeds)]
   default_workers = 6 if args.provider == "cuda" else 4
   max_workers = int(args.max_workers) if args.max_workers is not None else default_workers
   max_workers = max(1, max_workers)
@@ -1699,9 +1821,16 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
     max_workers=max_workers,
     provider=args.provider,
     threads=int(args.threads),
-    watchdog=watchdog,
+    watchdog=watchdog, job_timeout_s=args.job_timeout_s,
   )
+  companion = Path(__file__).resolve().parents[2]
+  sources = source_provenance(Path("/starpilot"), companion)
+  tree_status = {name: ("unknown" if dirty is None else "dirty" if dirty else "clean")
+                 for name, dirty in sources["dirty"].items()}
+  print(f"[bench] working trees: {tree_status}", flush=True)
   results = pool.run(jobs)
+  sources_changed = any(hashlib.sha256(((companion if path.startswith("tools/") else Path("/starpilot")) / path)
+                                       .read_bytes()).hexdigest() != digest for path, digest in sources["source_sha256"].items())
   assembled = assemble_model_outputs(results, models, cfgs, road_ids)
 
   out_dir = Path(args.out_dir)
@@ -1721,6 +1850,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
       provider=str(args.provider),
       pruned_control=pruned_control,
     )
+    meta.update(sources, sources_changed=sources_changed, schema_version=2, plant_preset=args.plant_preset, basic_graph_opt=args.basic_graph_opt,
+                scenario_suite=args.scenario_suite, seeds=args.seeds)
+    meta["plant_profile"]["rack_tau_s"] = None if args.plant_preset == "calibrated" else BENCH_PLANT_PROFILE["rack_tau_s"]
+    meta["job_errors"] = [{"config": r.config_id, "road": r.road_id, "error": r.error.splitlines()[0]}
+                          for r in results if r.model_id == m and r.error]
     payload = {**assembled[m], "_meta": meta}
     out_file.write_text(json.dumps(payload, indent=2))
     print(f"[bench] Wrote {m} -> {out_file}", flush=True)
@@ -1733,6 +1867,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Path]:
     f"(sum_job_s={sum_job_s:.1f}s, effective_speedup={speedup:.2f}x, stats={pool.stats})",
     flush=True,
   )
+  if sources_changed:
+    raise RuntimeError("Benchmark sources changed during execution; captured rows are diagnostic only")
+  if any(r.error for r in results):
+    raise RuntimeError('One or more jobs failed. Completed rows and job errors are in the output files.')
   return out_paths
 
 

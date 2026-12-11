@@ -15,6 +15,7 @@ from tools.mazda_ti.onnx_parallel_bench import (
   SELECTED_ROAD_IDS,
   WatchdogConfig,
   WatchdogWorkerPool,
+  _configure_ort,
   _extract_required_card_telemetry,
   assemble_model_outputs,
   build_arg_parser,
@@ -438,6 +439,39 @@ class TestWatchdogWorkerPool(unittest.TestCase):
     self.assertTrue(any("emergency_vram" in line for line in logs))
     self.assertTrue(all(h.shutdown_called for h in handles))
 
+  def test_failed_job_retires_poisoned_context_and_preserves_completed_rows(self):
+    from dataclasses import replace
+
+    class PoisonedWorker(_FakeWorkerHandle):
+      def poll_events(self):
+        events = super().poll_events()
+        for event in events:
+          if event["event"] == "result" and event["result"].road_id == "bad":
+            event["result"] = replace(event["result"], row={}, error="device failure")
+        return events
+
+    pool = WatchdogWorkerPool(max_workers=1, provider="cpu", worker_factory=PoisonedWorker,
+                              sleep_fn=lambda _: None, log_fn=lambda _: None)
+    jobs = build_jobs(["vfof223"], [{"id": "warm"}], ["first", "bad", "after"])
+    outcomes = {r.road_id: r for r in pool.run(jobs)}
+    self.assertEqual(outcomes["bad"].error, "device failure")
+    self.assertNotEqual(outcomes["bad"].worker_id, outcomes["after"].worker_id)
+    self.assertTrue(outcomes["first"].row and outcomes["after"].row)
+
+  def test_timeout_retires_worker_and_keeps_other_results(self):
+    from unittest.mock import patch
+    clock = _FakeClock()
+    pool = WatchdogWorkerPool(max_workers=1, provider="cpu", job_timeout_s=2.,
+                              worker_factory=lambda wid: _FakeWorkerHandle(wid, ticks_by_road={"hung": 100}),
+                              sleep_fn=clock.advance, log_fn=lambda msg: None)
+    roads = ["good", "hung", "later"]
+    with patch("tools.mazda_ti.onnx_parallel_bench.time.monotonic", clock):
+      results = pool.run(build_jobs(["model"], LIVE_CONFIGS[:1], roads))
+    self.assertEqual(len(results), 3)
+    self.assertIn("timed out", next(r.error for r in results if r.road_id == "hung"))
+    rows = assemble_model_outputs(results, ["model"], LIVE_CONFIGS[:1], roads)["model"]["PHASE2B_COLD"]
+    self.assertEqual([r["road_id"] for r in rows], ["good", "later"])
+
   def test_deterministic_ordering_and_model_affinity_across_3_models(self) -> None:
     # Make later roads finish much faster than earlier roads so completions arrive scrambled!
     ticks_by_road = {
@@ -589,6 +623,32 @@ class TestCliAndHelpers(unittest.TestCase):
 
     with self.assertRaises(RuntimeError):
       _extract_required_card_telemetry(_CardOk(), _CarMissingTaps(), {})
+
+  def test_requested_provider_and_graph_errors_fail_loudly(self):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    ort = SimpleNamespace(SessionOptions=SimpleNamespace, get_available_providers=lambda: ["CPUExecutionProvider"],
+                          InferenceSession=Mock(side_effect=RuntimeError("graph initialization failed")))
+    rt = {"ort": ort, "son": SimpleNamespace()}
+    _configure_ort("cuda", 1, rt=rt)
+    with self.assertRaisesRegex(RuntimeError, "CUDAExecutionProvider unavailable"):
+      rt["son"]._make_ort_session(Path("fixture.onnx"))
+    ort.InferenceSession.assert_not_called()
+    ort.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    with self.assertRaisesRegex(RuntimeError, "graph initialization failed"):
+      rt["son"]._make_ort_session(Path("fixture.onnx"))
+    ort.InferenceSession.assert_called_once()
+
+  def test_gate_rejects_partial_and_mixed_source_evidence(self):
+    import hashlib
+    meta = build_provenance_meta(model_id="tsf", models=["tsf"], provider="cuda", pruned_control=True,
+                                 starpilot_sha="test", git_sha="test")
+    meta.update(schema_version=2, source_sha256={"controller.py": hashlib.sha256(b"input").hexdigest()})
+    valid = reg_gate.validate_provenance
+    self.assertEqual(valid("tsf", meta, meta, require_provenance=True), [])
+    for change in ({"sources_changed": True}, {"job_errors": [{"error": "timeout"}]}, {"source_sha256": {}}):
+      self.assertTrue(valid("tsf", meta, {**meta, **change}, require_provenance=True), change)
 
   def test_provenance_meta_and_vendored_run_bench_v2(self) -> None:
     meta_ok = build_provenance_meta(
